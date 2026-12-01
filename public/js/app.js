@@ -9,9 +9,12 @@ import {
   deleteCargo,
   getAgendas,
   getAlunos,
+  getAlunosPorClasse,
   getCargos,
   getClasses,
   getDashboardStats,
+  getFrequenciasDaClasse,
+  getProfessores,
   getRelatorioAluno,
   getRelatorioAlunoPorNome,
   getRelatorioClasse,
@@ -19,9 +22,10 @@ import {
   getRelatorioTrimestre,
   getUsuarios,
   loginContexto,
-  savePresenca,
+  saveFrequenciaClasse,
   updateAgenda,
   updateAluno,
+  updateClasse,
   updateCargo,
   validarContexto,
 } from './api.js';
@@ -29,6 +33,11 @@ import { LOGO_CONFIG, createLogoMarkup, getLogoConfig } from './logo-config.js';
 
 const state = {
   trimestre: 1,
+  attendanceLoadId: 0,
+  presenceBound: false,
+  classesBound: false,
+  classes: [],
+  professores: [],
 };
 
 const ALUNO_CARGOS = [
@@ -136,6 +145,7 @@ function renderAuthState() {
 function logoutSession() {
   localStorage.removeItem('sssToken');
   localStorage.removeItem('sssUser');
+  localStorage.removeItem('sssChurch');
   renderAuthState();
   showToast('Sessão encerrada.', 'info');
 }
@@ -174,6 +184,7 @@ async function handleLoginSubmit(event) {
     const response = await loginContexto({ chave_contexto: chaveContexto, login, senha });
     localStorage.setItem('sssToken', response.token);
     localStorage.setItem('sssUser', JSON.stringify(response.user));
+    localStorage.setItem('sssChurch', JSON.stringify(response.igreja || contexto.igreja || null));
     renderAuthState();
     await initialize();
     showToast('Login realizado com sucesso!', 'success');
@@ -276,7 +287,7 @@ function bindDeleteAlunoButtons() {
       try {
         await deleteAluno(alunoId);
         showToast('Aluno excluído com sucesso!', 'success');
-        await Promise.all([loadDashboardStats(), loadAlunos()]);
+        await Promise.all([loadDashboardStats(), loadAlunos(), loadProfessores(), loadClasses()]);
       } catch (error) {
         console.error('Erro ao excluir aluno:', error);
         showToast(error.message || 'Não foi possível excluir o aluno.', 'error');
@@ -337,7 +348,7 @@ function renderClassRows(classes) {
   if (!tableBody) return;
 
   if (!classes.length) {
-    tableBody.innerHTML = '<tr><td colspan="3" class="text-center text-muted">Nenhuma turma cadastrada.</td></tr>';
+    tableBody.innerHTML = '<tr><td colspan="5" class="text-center text-muted">Nenhuma turma cadastrada.</td></tr>';
     return;
   }
 
@@ -345,8 +356,18 @@ function renderClassRows(classes) {
     .map((item) => `
       <tr>
         <td>${item.id}</td>
-        <td>${item.nome_classe}</td>
+        <td>${escapeHtml(item.nome_classe)}</td>
+        <td>
+          <div><strong>Oficial:</strong> ${escapeHtml(item.professor_oficial_nome || 'Não definido')}</div>
+          <div class="small text-muted"><strong>Auxiliares:</strong> ${[
+    item.professor_auxiliar_1_nome,
+    item.professor_auxiliar_2_nome,
+  ].filter(Boolean).map(escapeHtml).join(', ') || 'Nenhum'}</div>
+        </td>
         <td><span class="badge badge-good">Ativa</span></td>
+        <td>
+          <button class="btn btn-sm btn-outline-primary btn-edit-classe" type="button" data-classe-id="${Number(item.id)}" data-bs-toggle="modal" data-bs-target="#newClasseModal">Editar</button>
+        </td>
       </tr>
     `)
     .join('');
@@ -626,15 +647,23 @@ function renderAgendaSummary(agendas) {
   }
 
   list.innerHTML = items
-    .map((agenda) => `
+    .map((agenda) => {
+      const dateParts = formatAgendaDate(agenda.data_evento).split('/');
+      const day = dateParts.length === 2 ? dateParts[0] : '--';
+      const month = dateParts.length === 2 ? dateParts[1] : '';
+      return `
       <li>
-        <span class="event-date">${formatAgendaDate(agenda.data_evento).split('/').join('')}</span>
-        <div>
-          <strong>${agenda.titulo}</strong>
-          <small>${agenda.horario || 'Horário não informado'} • ${agenda.local || 'Local não informado'}</small>
+        <span class="event-date" aria-label="Data ${escapeHtml(formatAgendaDate(agenda.data_evento))}">
+          <strong>${escapeHtml(day)}</strong>
+          <small>${escapeHtml(month)}</small>
+        </span>
+        <div class="event-details">
+          <strong title="${escapeHtml(agenda.titulo)}">${escapeHtml(agenda.titulo)}</strong>
+          <small>${escapeHtml(agenda.horario || 'Horário não informado')} · ${escapeHtml(agenda.local || 'Local não informado')}</small>
         </div>
       </li>
-    `)
+    `;
+    })
     .join('');
 }
 
@@ -689,12 +718,6 @@ async function loadAlunos() {
     renderAlunoRows(alunos, '#alunosTableBody');
     renderAlunoRows(alunos, '#alunosTableBodySection');
 
-    document.querySelectorAll('.attendance-student').forEach((select) => {
-      select.innerHTML = '<option value="">Selecione o aluno</option>' + alunos
-        .map((aluno) => `<option value="${aluno.id}" data-classe-id="${aluno.classe_id}">${aluno.nome}</option>`)
-        .join('');
-    });
-
     return alunos;
   } catch (error) {
     console.error('Erro ao carregar alunos:', error);
@@ -708,9 +731,10 @@ async function loadAlunos() {
 async function loadClasses() {
   try {
     const classes = await getClasses();
+    state.classes = classes;
     renderClassRows(classes);
 
-    const selects = document.querySelectorAll('.classeSelect');
+    const selects = document.querySelectorAll('.classeSelect, .attendance-class');
     selects.forEach((select) => {
       select.innerHTML = '<option value="">Escolha a turma</option>' + classes
         .map((item) => `<option value="${item.id}">${item.nome_classe}</option>`)
@@ -720,10 +744,44 @@ async function loadClasses() {
     return classes;
   } catch (error) {
     console.error('Erro ao carregar turmas:', error);
+    state.classes = [];
     renderClassRows([]);
     showToast('Erro ao carregar a lista de turmas.', 'error');
     return [];
   }
+}
+
+async function loadProfessores() {
+  try {
+    state.professores = await getProfessores();
+    refreshClassTeacherOptions();
+    return state.professores;
+  } catch (error) {
+    console.error('Erro ao carregar professores:', error);
+    state.professores = [];
+    refreshClassTeacherOptions();
+    showToast(error.message || 'Não foi possível carregar os professores.', 'error');
+    return [];
+  }
+}
+
+function refreshClassTeacherOptions() {
+  const selects = [...document.querySelectorAll('.classe-professor')];
+  const selectedIds = new Set(selects.map((select) => select.value).filter(Boolean));
+
+  selects.forEach((select) => {
+    const currentValue = select.value;
+    select.innerHTML = '<option value="">Não definido</option>' + state.professores
+      .map((professor) => `<option value="${Number(professor.id)}">${escapeHtml(professor.nome)}</option>`)
+      .join('');
+    select.value = currentValue;
+
+    [...select.options].forEach((option) => {
+      if (option.value && option.value !== currentValue && selectedIds.has(option.value)) {
+        option.disabled = true;
+      }
+    });
+  });
 }
 
 async function loadUsuarios() {
@@ -944,6 +1002,26 @@ function bindEditAgendaForm() {
   });
 }
 
+async function loadLogoToDataUrl(key) {
+  const logoPath = LOGO_CONFIG[key]?.src;
+  if (!logoPath) {
+    return null;
+  }
+
+  const response = await fetch(logoPath);
+  if (!response.ok) {
+    throw new Error(`Não foi possível carregar o logotipo ${key}.`);
+  }
+
+  const blob = await response.blob();
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => resolve(reader.result);
+    reader.onerror = () => reject(new Error(`Não foi possível ler o logotipo ${key}.`));
+    reader.readAsDataURL(blob);
+  });
+}
+
 async function exportDashboardPdf() {
   const { jsPDF } = window.jspdf || {};
   if (!jsPDF) {
@@ -961,21 +1039,6 @@ async function exportDashboardPdf() {
 
     const doc = new jsPDF();
     const logoKeys = ['igreja', 'educacaoCrista', 'ebd'];
-
-    async function loadLogoToDataUrl(key) {
-      const logoPath = LOGO_CONFIG[key]?.src;
-      if (!logoPath) {
-        return null;
-      }
-
-      const response = await fetch(logoPath);
-      const blob = await response.blob();
-      return new Promise((resolve) => {
-        const reader = new FileReader();
-        reader.onloadend = () => resolve(reader.result);
-        reader.readAsDataURL(blob);
-      });
-    }
 
     const logoData = {};
     for (const key of logoKeys) {
@@ -1055,15 +1118,234 @@ async function exportDashboardPdf() {
   }
 }
 
-function setPresencaStatus(value, form) {
-  if (!form) return;
-  form.dataset.presente = String(value);
+function getReportInstitutionName() {
+  try {
+    const church = JSON.parse(localStorage.getItem('sssChurch') || 'null');
+    return church?.nome_institucao || 'Instituição não identificada';
+  } catch (error) {
+    console.warn('Não foi possível recuperar a instituição da sessão.', error);
+    return 'Instituição não identificada';
+  }
+}
 
-  form.querySelectorAll('.status-btn').forEach((button) => {
-    const active = button.dataset.presente === String(value);
-    button.classList.toggle('active', active);
-    button.setAttribute('aria-pressed', String(active));
-  });
+async function exportAttendanceReportPdf() {
+  const { jsPDF } = window.jspdf || {};
+  if (!jsPDF) {
+    showToast('Não foi possível exportar o PDF neste momento.', 'error');
+    return;
+  }
+
+  try {
+    const report = await getRelatorioGeral();
+    if (!Array.isArray(report.frequencias)) {
+      throw new Error('Atualize o backend local e tente exportar o relatório novamente.');
+    }
+
+    const doc = new jsPDF();
+    const pageWidth = doc.internal.pageSize.getWidth();
+    const pageHeight = doc.internal.pageSize.getHeight();
+    const margin = 14;
+    const contentWidth = pageWidth - margin * 2;
+    const bottomLimit = pageHeight - 16;
+    const logoKeys = ['igreja', 'educacaoCrista', 'ebd'];
+    const logoData = {};
+
+    await Promise.all(logoKeys.map(async (key) => {
+      try {
+        logoData[key] = await loadLogoToDataUrl(key);
+      } catch (error) {
+        console.warn(`Não foi possível carregar o logotipo ${key}:`, error);
+        logoData[key] = null;
+      }
+    }));
+
+    doc.setTextColor(25, 55, 60);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(15);
+    doc.text('Solution Sunday School (SSS)', pageWidth / 2, 16, { align: 'center' });
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(10);
+    doc.text(getReportInstitutionName(), pageWidth / 2, 22, { align: 'center' });
+
+    const logoWidth = 25;
+    const logoHeight = 17;
+    const logoCenters = [pageWidth * 0.25, pageWidth * 0.5, pageWidth * 0.75];
+    logoKeys.forEach((key, index) => {
+      if (!logoData[key]) return;
+
+      try {
+        doc.addImage(logoData[key], 'PNG', logoCenters[index] - logoWidth / 2, 26, logoWidth, logoHeight);
+      } catch (error) {
+        console.warn(`Não foi possível inserir o logotipo ${key} no PDF:`, error);
+      }
+    });
+
+    doc.setDrawColor(210, 224, 224);
+    doc.line(margin, 47, pageWidth - margin, 47);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(14);
+    doc.text('Relatório Geral de Frequência', pageWidth / 2, 55, { align: 'center' });
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(9);
+    doc.setTextColor(90, 105, 110);
+    doc.text(`Período: ${report.period_label || 'Geral anual'}  |  Emitido em: ${new Date().toLocaleDateString('pt-BR')}`, pageWidth / 2, 61, { align: 'center' });
+
+    let currentY = 70;
+    const startNewPage = () => {
+      doc.addPage();
+      currentY = 16;
+    };
+    const ensureSpace = (height) => {
+      if (currentY + height > bottomLimit) {
+        startNewPage();
+      }
+    };
+    const drawSectionTitle = (title) => {
+      ensureSpace(20);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(11);
+      doc.setTextColor(25, 55, 60);
+      doc.text(title, margin, currentY + 4);
+      currentY += 8;
+    };
+    const drawTable = (columns, rows) => {
+      const rowPadding = 3;
+      const lineHeight = 4.2;
+      const headerHeight = 9;
+      const drawHeader = () => {
+        let xPosition = margin;
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(8);
+        doc.setTextColor(255, 255, 255);
+        columns.forEach((column) => {
+          doc.setFillColor(12, 125, 121);
+          doc.setDrawColor(220, 230, 230);
+          doc.rect(xPosition, currentY, column.width, headerHeight, 'FD');
+          doc.text(column.label, xPosition + 2, currentY + 5.8, {
+            maxWidth: column.width - 4,
+          });
+          xPosition += column.width;
+        });
+        currentY += headerHeight;
+      };
+
+      ensureSpace(headerHeight + 1);
+      drawHeader();
+
+      const tableRows = rows.length
+        ? rows
+        : [columns.map((_, index) => (index === 0 ? 'Sem registros para exibir.' : '—'))];
+      tableRows.forEach((row) => {
+        const values = columns.map((_, index) => String(row[index] ?? '—'));
+        const wrappedValues = values.map((value, index) => doc.splitTextToSize(value, columns[index].width - 4));
+        const rowHeight = Math.max(8, Math.max(...wrappedValues.map((lines) => lines.length)) * lineHeight + rowPadding * 2);
+
+        if (currentY + rowHeight > bottomLimit) {
+          startNewPage();
+          drawHeader();
+        }
+
+        let xPosition = margin;
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(8);
+        doc.setTextColor(45, 55, 60);
+        columns.forEach((column, index) => {
+          doc.setDrawColor(215, 225, 225);
+          doc.setFillColor(255, 255, 255);
+          doc.rect(xPosition, currentY, column.width, rowHeight, 'FD');
+          doc.text(wrappedValues[index], xPosition + 2, currentY + rowPadding + 3.2, {
+            lineHeightFactor: 1.15,
+          });
+          xPosition += column.width;
+        });
+        currentY += rowHeight;
+      });
+
+      currentY += 5;
+    };
+
+    const summary = report.resumo || {};
+    const frequencies = report.frequencias;
+    const lessonDates = new Set(frequencies.map((item) => item.data_aula));
+    const summaryRows = [
+      ['Alunos matriculados', summary.totalAlunos ?? 0],
+      ['Turmas', summary.totalClasses ?? 0],
+      ['Datas com frequência registrada', lessonDates.size],
+      ['Presenças registradas', summary.totalPresencas ?? 0],
+      ['Faltas registradas', summary.totalFaltas ?? 0],
+      ['Média geral de frequência', formatPercent(summary.mediaGeral ?? 0)],
+    ];
+
+    drawSectionTitle('Resumo geral');
+    drawTable([
+      { label: 'Indicador', width: contentWidth * 0.68 },
+      { label: 'Resultado', width: contentWidth * 0.32 },
+    ], summaryRows);
+
+    drawSectionTitle('Resumo por turma');
+    drawTable([
+      { label: 'Turma', width: contentWidth * 0.34 },
+      { label: 'Alunos', width: contentWidth * 0.14 },
+      { label: 'Presenças', width: contentWidth * 0.17 },
+      { label: 'Frequência média', width: contentWidth * 0.2 },
+      { label: 'Faltas', width: contentWidth * 0.15 },
+    ], (report.turmas || []).map((turma) => {
+      const faltas = frequencies.filter((item) => Number(item.classe_id) === Number(turma.id) && Number(item.presente) !== 1).length;
+      return [
+        turma.nome_classe,
+        turma.total_alunos ?? 0,
+        turma.total_presencas ?? 0,
+        formatPercent(turma.media_presenca ?? 0),
+        faltas,
+      ];
+    }));
+
+    drawSectionTitle('Frequência detalhada por turma');
+    const detailColumns = [
+      { label: 'Data', width: contentWidth * 0.18 },
+      { label: 'Nome do aluno', width: contentWidth * 0.6 },
+      { label: 'Presença', width: contentWidth * 0.22 },
+    ];
+    const classes = report.turmas || [];
+    if (!classes.length) {
+      drawTable(detailColumns, [['—', 'Nenhuma turma cadastrada.', '—']]);
+    } else {
+      classes.forEach((turma) => {
+        ensureSpace(20);
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(10);
+        doc.setTextColor(25, 55, 60);
+        doc.text(turma.nome_classe, margin, currentY + 4);
+        currentY += 7;
+
+        const classRows = frequencies
+          .filter((item) => Number(item.classe_id) === Number(turma.id))
+          .map((item) => [
+            formatAttendanceDate(item.data_aula),
+            item.aluno_nome,
+            Number(item.presente) === 1 ? 'Presente' : 'Faltou',
+          ]);
+        drawTable(detailColumns, classRows.length
+          ? classRows
+          : [['—', 'Sem registros de frequência nesta turma.', '—']]);
+      });
+    }
+
+    const pageCount = doc.internal.getNumberOfPages();
+    for (let page = 1; page <= pageCount; page += 1) {
+      doc.setPage(page);
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(8);
+      doc.setTextColor(115, 125, 130);
+      doc.text(`Página ${page} de ${pageCount}`, pageWidth - margin, pageHeight - 7, { align: 'right' });
+    }
+
+    doc.save('relatorio-geral-frequencia.pdf');
+    showToast('Relatório de frequência exportado com sucesso!', 'success');
+  } catch (error) {
+    console.error('Erro ao exportar relatório de frequência:', error);
+    showToast(error.message || 'Não foi possível gerar o relatório em PDF.', 'error');
+  }
 }
 
 function formatLocalDateInput(date) {
@@ -1073,99 +1355,215 @@ function formatLocalDateInput(date) {
   return `${year}-${month}-${day}`;
 }
 
-function getMostRecentSunday() {
-  const sunday = new Date();
-  sunday.setHours(0, 0, 0, 0);
-  sunday.setDate(sunday.getDate() - sunday.getDay());
-  return formatLocalDateInput(sunday);
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, (character) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  })[character]);
 }
 
-function isSundayDate(value) {
-  if (!value) return false;
-  const date = new Date(`${value}T00:00:00`);
-  return !Number.isNaN(date.getTime()) &&
-    date.getDay() === 0 &&
-    formatLocalDateInput(date) === value;
+function showAttendanceFeedback(message, type = 'danger') {
+  const feedback = document.querySelector('#attendanceFeedback');
+  if (!feedback) return;
+  feedback.className = `alert alert-${type} mb-0`;
+  feedback.textContent = message;
+}
+
+function renderAttendanceRoster(alunos, frequencias) {
+  const roster = document.querySelector('#attendanceRoster');
+  const count = document.querySelector('#attendanceRosterCount');
+  const saveButton = document.querySelector('#btnSaveClassAttendance');
+  const allPresentButton = document.querySelector('#btnMarcarTodosPresentes');
+  const existingStatus = document.querySelector('#attendanceExistingStatus');
+  if (!roster) return;
+
+  const currentStatus = new Map(frequencias.map((item) => [Number(item.aluno_id), Number(item.presente)]));
+  const existing = frequencias.length > 0;
+  if (existingStatus) {
+    existingStatus.className = `badge ${existing ? 'text-bg-success' : 'text-bg-secondary'} align-self-center`;
+    existingStatus.textContent = existing
+      ? `Chamada já lançada (${frequencias.length} de ${alunos.length} alunos) — pode editar`
+      : 'Chamada ainda não lançada';
+  }
+  if (count) count.textContent = `${alunos.length} ${alunos.length === 1 ? 'aluno' : 'alunos'}`;
+  if (saveButton) saveButton.disabled = alunos.length === 0;
+  if (allPresentButton) allPresentButton.disabled = alunos.length === 0;
+
+  if (alunos.length === 0) {
+    roster.innerHTML = '<div class="alert alert-light mb-0">Não há alunos matriculados nesta turma.</div>';
+    return;
+  }
+
+  roster.innerHTML = `
+    <table class="table table-hover align-middle mb-0 attendance-table">
+      <thead class="table-light">
+        <tr><th scope="col">Aluno</th><th scope="col" class="text-end">Frequência</th></tr>
+      </thead>
+      <tbody>
+        ${alunos.map((aluno) => {
+    const status = currentStatus.has(Number(aluno.id)) ? currentStatus.get(Number(aluno.id)) : 1;
+    return `
+          <tr data-student-id="${Number(aluno.id)}">
+            <th scope="row" class="fw-semibold">${escapeHtml(aluno.nome)}</th>
+            <td>
+              <div class="attendance-toggle-group" role="group" aria-label="Frequência de ${escapeHtml(aluno.nome)}">
+                <button type="button" class="btn btn-sm attendance-toggle present ${status === 1 ? 'active' : ''}" data-presente="1" aria-pressed="${status === 1}">Presente</button>
+                <button type="button" class="btn btn-sm attendance-toggle absent ${status === 0 ? 'active' : ''}" data-presente="0" aria-pressed="${status === 0}">Faltou</button>
+              </div>
+            </td>
+          </tr>`;
+  }).join('')}
+      </tbody>
+    </table>
+  `;
+}
+
+async function loadAttendanceRoster() {
+  const classSelect = document.querySelector('#select-classe-chamada');
+  const dateInput = document.querySelector('#data-aula-chamada');
+  const roster = document.querySelector('#attendanceRoster');
+  const saveButton = document.querySelector('#btnSaveClassAttendance');
+  const allPresentButton = document.querySelector('#btnMarcarTodosPresentes');
+  const existingStatus = document.querySelector('#attendanceExistingStatus');
+  const classeId = Number(classSelect?.value || 0);
+  const dataAula = dateInput?.value || '';
+  const loadId = ++state.attendanceLoadId;
+
+  const feedback = document.querySelector('#attendanceFeedback');
+  if (feedback) {
+    feedback.className = 'alert d-none mb-0';
+    feedback.textContent = '';
+  }
+  if (saveButton) saveButton.disabled = true;
+  if (allPresentButton) allPresentButton.disabled = true;
+  if (existingStatus) {
+    existingStatus.className = 'badge text-bg-secondary align-self-center';
+    existingStatus.textContent = 'Selecione uma turma e a data';
+  }
+  if (!classeId || !dataAula) {
+    if (roster) roster.innerHTML = '<div class="alert alert-light mb-0">Selecione uma turma e a data da aula.</div>';
+    return;
+  }
+
+  if (roster) roster.innerHTML = '<div class="alert alert-info mb-0">Carregando alunos da turma...</div>';
+  try {
+    const [alunos, frequencias] = await Promise.all([
+      getAlunosPorClasse(classeId),
+      getFrequenciasDaClasse(classeId, dataAula),
+    ]);
+    if (loadId !== state.attendanceLoadId) return;
+    renderAttendanceRoster(alunos, frequencias);
+  } catch (error) {
+    if (loadId !== state.attendanceLoadId) return;
+    console.error('Erro ao carregar chamada da turma:', error);
+    if (roster) roster.innerHTML = `<div class="alert alert-danger mb-0">${escapeHtml(error.message || 'Não foi possível carregar a turma.')}</div>`;
+  }
 }
 
 function bindPresenceForm() {
-  const forms = [document.querySelector('#frequenciaForm'), document.querySelector('#frequenciaFormSection')];
+  if (state.presenceBound) return;
+  state.presenceBound = true;
 
-  forms.forEach((form) => {
-    if (!form) return;
+  const form = document.querySelector('#frequenciaFormSection');
+  const classSelect = document.querySelector('#select-classe-chamada');
+  const dateInput = document.querySelector('#data-aula-chamada');
+  const roster = document.querySelector('#attendanceRoster');
+  const quickForm = document.querySelector('#quickAttendanceForm');
+  const quickClassSelect = document.querySelector('#quickClassSelect');
+  const quickDateInput = document.querySelector('#quickAttendanceDate');
+  const markAllButton = document.querySelector('#btnMarcarTodosPresentes');
+  const saveButton = document.querySelector('#btnSaveClassAttendance');
 
-    setPresencaStatus(true, form);
+  if (dateInput) dateInput.value = formatLocalDateInput(new Date());
+  if (quickDateInput) quickDateInput.value = formatLocalDateInput(new Date());
+  classSelect?.addEventListener('change', loadAttendanceRoster);
+  dateInput?.addEventListener('change', loadAttendanceRoster);
 
-    const dateInput = form.querySelector('.attendance-date');
-    if (dateInput) {
-      dateInput.value = getMostRecentSunday();
-      dateInput.addEventListener('change', () => {
-        dateInput.setCustomValidity(isSundayDate(dateInput.value)
-          ? ''
-          : 'Selecione um domingo para registrar a frequência da EBD.');
+  quickForm?.addEventListener('submit', (event) => {
+    event.preventDefault();
+    if (!classSelect || !dateInput || !quickClassSelect?.value || !quickDateInput?.value) return;
+    classSelect.value = quickClassSelect.value;
+    dateInput.value = quickDateInput.value;
+    activateSection('frequencia');
+    loadAttendanceRoster();
+  });
+
+  roster?.addEventListener('click', (event) => {
+    const button = event.target.closest('.attendance-toggle');
+    if (!button) return;
+    const row = button.closest('[data-student-id]');
+    if (!row) return;
+    row.querySelectorAll('.attendance-toggle').forEach((toggle) => {
+      const active = toggle === button;
+      toggle.classList.toggle('active', active);
+      toggle.setAttribute('aria-pressed', String(active));
+    });
+  });
+
+  markAllButton?.addEventListener('click', () => {
+    roster?.querySelectorAll('tr[data-student-id]').forEach((row) => {
+      const presentButton = row.querySelector('.attendance-toggle[data-presente="1"]');
+      row.querySelectorAll('.attendance-toggle').forEach((button) => {
+        const active = button === presentButton;
+        button.classList.toggle('active', active);
+        button.setAttribute('aria-pressed', String(active));
       });
+    });
+  });
+
+  form?.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const classeId = Number(classSelect?.value || 0);
+    const dataAula = dateInput?.value || '';
+    const rows = [...(roster?.querySelectorAll('tr[data-student-id]') || [])];
+    if (!classeId || !dataAula || rows.length === 0) {
+      showAttendanceFeedback('Selecione uma turma com alunos e informe a data da aula.');
+      return;
     }
 
-    const studentSelect = form.querySelector('.attendance-student');
-    const classSelect = form.querySelector('.attendance-class');
-    studentSelect?.addEventListener('change', () => {
-      const selectedOption = studentSelect.selectedOptions[0];
-      const studentClassId = selectedOption?.dataset.classeId;
-      if (classSelect && studentClassId) {
-        classSelect.value = studentClassId;
+    const registros = rows.map((row) => ({
+      aluno_id: Number(row.dataset.studentId),
+      presente: Number(row.querySelector('.attendance-toggle.active')?.dataset.presente),
+    }));
+    if (registros.some((item) => !item.aluno_id || ![0, 1].includes(item.presente))) {
+      showAttendanceFeedback('Defina Presente ou Faltou para todos os alunos antes de salvar.');
+      return;
+    }
+
+    if (saveButton) {
+      saveButton.disabled = true;
+      saveButton.dataset.originalText = saveButton.textContent;
+      saveButton.innerHTML = '<span class="spinner-border spinner-border-sm me-2" aria-hidden="true"></span>Salvando...';
+    }
+    if (classSelect) classSelect.disabled = true;
+    if (dateInput) dateInput.disabled = true;
+    try {
+      const result = await saveFrequenciaClasse({ classe_id: classeId, data_aula: dataAula, registros });
+      await loadAttendanceRoster();
+      showAttendanceFeedback(result.message || 'Frequência da turma salva com sucesso.', 'success');
+      showToast('Frequência da turma salva com sucesso!', 'success');
+      await Promise.all([
+        loadDashboardStats(),
+        loadRelatorioClasseData(),
+        loadRelatorioGeralData(),
+        loadRelatorioTrimestreData(Number(document.querySelector('#trimestreRelatorioSelect')?.value || 1)),
+      ]);
+    } catch (error) {
+      console.error('Erro ao salvar frequência da turma:', error);
+      showAttendanceFeedback(error.message || 'Não foi possível salvar a frequência da turma.');
+      showToast(error.message || 'Não foi possível salvar a frequência da turma.', 'error');
+    } finally {
+      if (saveButton) {
+        saveButton.textContent = saveButton.dataset.originalText || 'Salvar Frequência da Classe';
+        delete saveButton.dataset.originalText;
+        saveButton.disabled = rows.length === 0;
       }
-    });
-
-    form.addEventListener('submit', async (event) => {
-      event.preventDefault();
-
-      const alunoId = Number(form.querySelector('.attendance-student')?.value || 0);
-      const classeId = Number(form.querySelector('.attendance-class')?.value || 0);
-      const dataAula = dateInput?.value || '';
-
-      if (!alunoId || !classeId) {
-        showToast('Selecione aluno e turma para registrar presença.', 'error');
-        return;
-      }
-
-      if (!isSundayDate(dataAula)) {
-        showToast('Selecione um domingo para registrar a frequência da EBD.', 'error');
-        dateInput?.focus();
-        return;
-      }
-
-      const payload = {
-        aluno_id: alunoId,
-        classe_id: classeId,
-        presente: form.dataset.presente === 'true',
-        data_aula: dataAula,
-      };
-
-      try {
-        const response = await savePresenca(payload);
-        showToast(payload.presente ? 'Presença registrada com sucesso!' : 'Falta registrada com sucesso!', 'success');
-        form.reset();
-        if (dateInput) dateInput.value = getMostRecentSunday();
-        setPresencaStatus(true, form);
-        const reportStudentSelect = document.querySelector('#alunoRelatorioSelect');
-        const reportNameInput = document.querySelector('#relatorioAlunoNome');
-        if (reportStudentSelect) reportStudentSelect.value = String(alunoId);
-        if (reportNameInput) reportNameInput.value = '';
-        await Promise.all([
-          loadDashboardStats(),
-          loadAlunos(),
-          loadRelatorioClasseData(),
-          loadRelatorioGeralData(),
-          loadRelatorioTrimestreData(Number(document.querySelector('#trimestreRelatorioSelect')?.value || 1)),
-          loadRelatorioAlunoData(),
-        ]);
-        activateSection('frequencia');
-        return response;
-      } catch (error) {
-        console.error('Erro ao registrar presença:', error);
-        showToast(error.message || 'Não foi possível salvar presença.', 'error');
-      }
-    });
+      if (classSelect) classSelect.disabled = false;
+      if (dateInput) dateInput.disabled = false;
+    }
   });
 }
 
@@ -1196,7 +1594,7 @@ function bindAlunoEditForm() {
       if (modal) modal.hide();
       form.reset();
 
-      await Promise.all([loadDashboardStats(), loadAlunos()]);
+      await Promise.all([loadDashboardStats(), loadAlunos(), loadProfessores()]);
     } catch (error) {
       console.error('Erro ao atualizar aluno:', error);
       showToast(error.message || 'Não foi possível atualizar o aluno.', 'error');
@@ -1228,7 +1626,7 @@ function bindNewAlunoForm() {
       const modalElement = document.querySelector('#newAlunoModal');
       const modal = window.bootstrap ? window.bootstrap.Modal.getInstance(modalElement) : null;
       if (modal) modal.hide();
-      await Promise.all([loadDashboardStats(), loadAlunos()]);
+      await Promise.all([loadDashboardStats(), loadAlunos(), loadProfessores()]);
     } catch (error) {
       console.error('Erro ao cadastrar aluno:', error);
       showToast(error.message || 'Não foi possível cadastrar o aluno.', 'error');
@@ -1238,7 +1636,49 @@ function bindNewAlunoForm() {
 
 function bindNewClasseForm() {
   const form = document.querySelector('#newClasseForm');
-  if (!form) return;
+  const classIdInput = document.querySelector('#classeId');
+  const title = document.querySelector('#newClasseModalLabel');
+  const submitButton = document.querySelector('#btnSalvarClasse');
+  const classTable = document.querySelector('#classesTableBody');
+  const newClassButton = document.querySelector('#btnNovaTurma');
+  if (!form || state.classesBound) return;
+  state.classesBound = true;
+
+  const resetClassForm = () => {
+    form.reset();
+    if (classIdInput) classIdInput.value = '';
+    if (title) title.textContent = 'Nova turma';
+    if (submitButton) submitButton.textContent = 'Salvar turma';
+    refreshClassTeacherOptions();
+  };
+
+  newClassButton?.addEventListener('click', resetClassForm);
+
+  form.addEventListener('change', (event) => {
+    if (event.target.closest('.classe-professor')) {
+      refreshClassTeacherOptions();
+    }
+  });
+
+  classTable?.addEventListener('click', (event) => {
+    const button = event.target.closest('.btn-edit-classe');
+    if (!button) return;
+    const classe = state.classes.find((item) => Number(item.id) === Number(button.dataset.classeId));
+    if (!classe) {
+      showToast('Não foi possível carregar os dados desta turma. Atualize a listagem e tente novamente.', 'error');
+      return;
+    }
+
+    form.reset();
+    if (classIdInput) classIdInput.value = String(classe.id);
+    document.querySelector('#newClasseNome').value = classe.nome_classe || '';
+    document.querySelector('#classeProfessorOficial').value = String(classe.professor_oficial_id || '');
+    document.querySelector('#classeProfessorAuxiliar1').value = String(classe.professor_auxiliar_1_id || '');
+    document.querySelector('#classeProfessorAuxiliar2').value = String(classe.professor_auxiliar_2_id || '');
+    if (title) title.textContent = 'Editar turma';
+    if (submitButton) submitButton.textContent = 'Salvar alterações';
+    refreshClassTeacherOptions();
+  });
 
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
@@ -1249,17 +1689,46 @@ function bindNewClasseForm() {
       return;
     }
 
+    const classeId = Number(classIdInput?.value || 0);
+    const payload = {
+      nome_classe: nomeClasse,
+      professor_oficial_id: document.querySelector('#classeProfessorOficial')?.value || null,
+      professor_auxiliar_1_id: document.querySelector('#classeProfessorAuxiliar1')?.value || null,
+      professor_auxiliar_2_id: document.querySelector('#classeProfessorAuxiliar2')?.value || null,
+    };
+    const selectedProfessors = [
+      payload.professor_oficial_id,
+      payload.professor_auxiliar_1_id,
+      payload.professor_auxiliar_2_id,
+    ].filter(Boolean);
+    if (new Set(selectedProfessors).size !== selectedProfessors.length) {
+      showToast('Selecione professores diferentes para cada função.', 'error');
+      return;
+    }
+
     try {
-      await createClasse({ nome_classe: nomeClasse });
-      showToast('Turma cadastrada com sucesso!', 'success');
-      form.reset();
+      if (submitButton) {
+        submitButton.disabled = true;
+        submitButton.textContent = classeId ? 'Atualizando...' : 'Salvando...';
+      }
+      if (classeId) {
+        await updateClasse(classeId, payload);
+        showToast('Turma atualizada com sucesso!', 'success');
+      } else {
+        await createClasse(payload);
+        showToast('Turma cadastrada com sucesso!', 'success');
+      }
+
       const modalElement = document.querySelector('#newClasseModal');
       const modal = window.bootstrap ? window.bootstrap.Modal.getInstance(modalElement) : null;
       if (modal) modal.hide();
-      await loadClasses();
+      resetClassForm();
+      await Promise.all([loadClasses(), loadProfessores()]);
     } catch (error) {
-      console.error('Erro ao cadastrar turma:', error);
-      showToast(error.message || 'Não foi possível cadastrar a turma.', 'error');
+      console.error('Erro ao salvar turma:', error);
+      showToast(error.message || 'Não foi possível salvar a turma.', 'error');
+    } finally {
+      if (submitButton) submitButton.disabled = false;
     }
   });
 }
@@ -1293,14 +1762,6 @@ function bindNewUsuarioForm() {
       console.error('Erro ao cadastrar usuário:', error);
       showToast(error.message || 'Não foi possível cadastrar o perfil.', 'error');
     }
-  });
-}
-
-function bindStatusButtons() {
-  document.querySelectorAll('.status-btn').forEach((button) => {
-    button.addEventListener('click', () => {
-      setPresencaStatus(button.dataset.presente === 'true', button.closest('form'));
-    });
   });
 }
 
@@ -1539,7 +2000,6 @@ async function loadRelatorioTrimestreData(trimestre = 1) {
 async function initialize() {
   renderLogos();
   bindAuthControls();
-  bindStatusButtons();
   bindPresenceForm();
   bindAlunoEditForm();
   bindNewAlunoForm();
@@ -1558,7 +2018,7 @@ async function initialize() {
   }
 
   if (exportButtonRelatorio) {
-    exportButtonRelatorio.addEventListener('click', exportDashboardPdf);
+    exportButtonRelatorio.addEventListener('click', exportAttendanceReportPdf);
   }
 
   renderAuthState();
@@ -1569,13 +2029,14 @@ async function initialize() {
 
   activateSection('dashboard');
 
-  const [stats, alunos, classes, usuarios, agendas, cargos] = await Promise.all([
+  const [stats, alunos, classes, usuarios, agendas, cargos, professores] = await Promise.all([
     loadDashboardStats(),
     loadAlunos(),
     loadClasses(),
     loadUsuarios(),
     loadAgendas(),
     loadCargos(),
+    loadProfessores(),
   ]);
 
   populateRelatorioSelects(alunos || [], classes || []);
@@ -1586,7 +2047,7 @@ async function initialize() {
     loadRelatorioTrimestreData(Number(document.querySelector('#trimestreRelatorioSelect')?.value || 1)),
   ]);
 
-  return { stats, alunos, classes, usuarios, agendas };
+  return { stats, alunos, classes, usuarios, agendas, professores };
 }
 
 if (document.readyState === 'loading') {

@@ -156,6 +156,16 @@ export async function initializeDatabase(): Promise<void> {
       await db.query(statement);
     }
 
+    await db.query(
+      'ALTER TABLE classes ADD COLUMN IF NOT EXISTS professor_oficial_id INTEGER REFERENCES alunos(id) ON DELETE SET NULL',
+    );
+    await db.query(
+      'ALTER TABLE classes ADD COLUMN IF NOT EXISTS professor_auxiliar_1_id INTEGER REFERENCES alunos(id) ON DELETE SET NULL',
+    );
+    await db.query(
+      'ALTER TABLE classes ADD COLUMN IF NOT EXISTS professor_auxiliar_2_id INTEGER REFERENCES alunos(id) ON DELETE SET NULL',
+    );
+
     const totalIgrejas = await get<{ total: number }>('SELECT COUNT(*)::int AS total FROM igrejas');
     if ((totalIgrejas?.total ?? 0) === 0) {
       const seedIgrejas = [

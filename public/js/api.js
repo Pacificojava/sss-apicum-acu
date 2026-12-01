@@ -1,4 +1,8 @@
-const API_BASE = '';
+const { hostname, port } = window.location;
+const isLocalHost = hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '';
+const API_BASE = isLocalHost && port !== '8080'
+  ? `http://${hostname || 'localhost'}:8080`
+  : '';
 
 function getAuthToken() {
   return localStorage.getItem('sssToken') || '';
@@ -32,7 +36,9 @@ async function requestJson(url, options = {}) {
   if (!response.ok) {
     const message = typeof payload === 'object' && payload && payload.error
       ? payload.error
-      : `O servidor respondeu com HTTP ${response.status}. Confirme que o backend local está atualizado.`;
+      : response.status === 405
+        ? 'A requisição chegou a um servidor sem essa rota. Inicie o sistema com npm run dev e abra http://localhost:8080.'
+        : `O servidor respondeu com HTTP ${response.status}. Confirme que o backend local está atualizado.`;
     throw new Error(message);
   }
 
@@ -61,12 +67,25 @@ export async function getClasses() {
   return requestJson('/api/classes');
 }
 
+export async function getProfessores() {
+  return requestJson('/api/professores');
+}
+
 export async function getAgendas() {
   return requestJson('/api/agendas');
 }
 
 export async function getAlunos() {
   return requestJson('/api/alunos');
+}
+
+export async function getAlunosPorClasse(classeId) {
+  return requestJson(`/api/alunos/classe/${encodeURIComponent(classeId)}`);
+}
+
+export async function getFrequenciasDaClasse(classeId, dataAula) {
+  const params = new URLSearchParams({ classe_id: String(classeId), data_aula: dataAula });
+  return requestJson(`/api/frequencias?${params.toString()}`);
 }
 
 export async function getUsuarios() {
@@ -101,8 +120,8 @@ export async function getDashboardStats() {
   return requestJson('/api/dashboard/stats');
 }
 
-export async function savePresenca(payload) {
-  return requestJson('/api/frequencias', {
+export async function saveFrequenciaClasse(payload) {
+  return requestJson('/api/frequencias/lote', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
@@ -118,6 +137,13 @@ export async function createAluno(payload) {
 export async function createClasse(payload) {
   return requestJson('/api/classes', {
     method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateClasse(id, payload) {
+  return requestJson(`/api/classes/${id}`, {
+    method: 'PUT',
     body: JSON.stringify(payload),
   });
 }

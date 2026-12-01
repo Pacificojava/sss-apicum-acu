@@ -217,32 +217,18 @@
                 </div>
               </div>
 
-              <form id="frequenciaForm" class="mini-form">
+              <form id="quickAttendanceForm" class="mini-form">
                 <div class="mb-3">
-                  <label class="form-label" for="dataAula">Domingo da EBD</label>
-                  <input id="dataAula" class="form-control form-control-sm attendance-date" type="date" required />
-                  <small class="text-muted">O registro de frequência é permitido somente aos domingos.</small>
-                </div>
-                <div class="mb-3">
-                  <label class="form-label">Aluno</label>
-                  <select id="alunoSelect" class="form-select form-select-sm attendance-student" required>
-                    <option value="">Selecione o aluno</option>
-                  </select>
-                </div>
-                <div class="mb-3">
-                  <label class="form-label">Turma</label>
-                  <select id="classeSelect" class="form-select form-select-sm classeSelect attendance-class" required>
+                  <label class="form-label" for="quickClassSelect">Classe/Turma</label>
+                  <select id="quickClassSelect" class="form-select form-select-sm attendance-class" required>
                     <option value="">Escolha a turma</option>
                   </select>
                 </div>
                 <div class="mb-3">
-                  <label class="form-label">Status</label>
-                  <div class="status-options">
-                    <button type="button" class="status-btn present active" data-presente="true" aria-pressed="true">Presente</button>
-                    <button type="button" class="status-btn absent" data-presente="false" aria-pressed="false">Faltou</button>
-                  </div>
+                  <label class="form-label" for="quickAttendanceDate">Data da aula</label>
+                  <input id="quickAttendanceDate" class="form-control form-control-sm" type="date" required />
                 </div>
-                <button type="submit" class="btn btn-primary w-100 rounded-pill mt-2">Salvar presença</button>
+                <button type="submit" class="btn btn-primary w-100 rounded-pill mt-2">Abrir chamada da turma</button>
               </form>
             </div>
           </section>
@@ -366,7 +352,9 @@
                   <tr>
                     <th>ID</th>
                     <th>Nome da turma</th>
+                    <th>Docentes</th>
                     <th>Status</th>
+                    <th>Ações</th>
                   </tr>
                 </thead>
                 <tbody id="classesTableBody"></tbody>
@@ -384,33 +372,32 @@
               </div>
             </div>
             <form id="frequenciaFormSection" class="mini-form">
-              <div class="row g-3">
+              <div class="row g-3 align-items-end">
                 <div class="col-md-6">
-                  <label class="form-label" for="dataAulaSection">Domingo da EBD</label>
-                  <input id="dataAulaSection" class="form-control form-control-sm attendance-date" type="date" required />
-                  <small class="text-muted">O registro de frequência é permitido somente aos domingos.</small>
-                </div>
-                <div class="col-md-6">
-                  <label class="form-label">Aluno</label>
-                  <select id="alunoSelectSection" class="form-select form-select-sm attendance-student" required>
-                    <option value="">Selecione o aluno</option>
+                  <label class="form-label" for="select-classe-chamada">Classe/Turma</label>
+                  <select id="select-classe-chamada" class="form-select attendance-class" required>
+                    <option value="">Selecione a turma</option>
                   </select>
                 </div>
                 <div class="col-md-6">
-                  <label class="form-label">Turma</label>
-                  <select id="classeSelectSection" class="form-select form-select-sm classeSelect attendance-class" required>
-                    <option value="">Escolha a turma</option>
-                  </select>
+                  <label class="form-label" for="data-aula-chamada">Data da aula</label>
+                  <input id="data-aula-chamada" class="form-control" type="date" required />
+                </div>
+                <div class="col-12 d-flex flex-wrap gap-2 justify-content-between align-items-center">
+                  <div class="d-flex flex-wrap gap-2">
+                    <button id="btnMarcarTodosPresentes" class="btn btn-outline-success" type="button" disabled>Marcar todos como Presentes</button>
+                    <span id="attendanceExistingStatus" class="badge text-bg-secondary align-self-center">Selecione uma turma e a data</span>
+                  </div>
+                  <span id="attendanceRosterCount" class="text-muted small" aria-live="polite"></span>
                 </div>
                 <div class="col-12">
-                  <label class="form-label">Status</label>
-                  <div class="status-options">
-                    <button type="button" class="status-btn present active" data-presente="true" aria-pressed="true">Presente</button>
-                    <button type="button" class="status-btn absent" data-presente="false" aria-pressed="false">Faltou</button>
+                  <div id="attendanceFeedback" class="alert d-none mb-0" role="status" aria-live="polite"></div>
+                  <div id="attendanceRoster" class="table-responsive mt-3">
+                    <div class="alert alert-light mb-0">Selecione uma turma para carregar os alunos.</div>
                   </div>
                 </div>
-                <div class="col-12">
-                  <button type="submit" class="btn btn-primary rounded-pill">Salvar presença</button>
+                <div class="col-12 d-flex justify-content-end">
+                  <button id="btnSaveClassAttendance" type="submit" class="btn btn-primary rounded-pill px-4" disabled>Salvar Frequência da Classe</button>
                 </div>
               </div>
             </form>
@@ -771,14 +758,35 @@
               <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Fechar"></button>
             </div>
             <div class="modal-body">
+              <input id="classeId" type="hidden" />
               <div class="mb-3">
                 <label for="newClasseNome" class="form-label">Nome da turma</label>
                 <input id="newClasseNome" type="text" class="form-control" placeholder="Ex.: Adultos" required />
               </div>
+              <div class="mb-3">
+                <label for="classeProfessorOficial" class="form-label fw-semibold">Professor oficial (titular)</label>
+                <select id="classeProfessorOficial" class="form-select classe-professor">
+                  <option value="">Não definido</option>
+                </select>
+              </div>
+              <div class="row g-3">
+                <div class="col-md-6">
+                  <label for="classeProfessorAuxiliar1" class="form-label">Professor auxiliar 1</label>
+                  <select id="classeProfessorAuxiliar1" class="form-select classe-professor">
+                    <option value="">Não definido</option>
+                  </select>
+                </div>
+                <div class="col-md-6">
+                  <label for="classeProfessorAuxiliar2" class="form-label">Professor auxiliar 2</label>
+                  <select id="classeProfessorAuxiliar2" class="form-select classe-professor">
+                    <option value="">Não definido</option>
+                  </select>
+                </div>
+              </div>
             </div>
             <div class="modal-footer">
               <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancelar</button>
-              <button type="submit" class="btn btn-primary">Salvar turma</button>
+              <button id="btnSalvarClasse" type="submit" class="btn btn-primary">Salvar turma</button>
             </div>
           </form>
         </div>

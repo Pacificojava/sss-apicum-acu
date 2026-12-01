@@ -4,7 +4,7 @@ import path from 'path';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 
-import { all, get, initializeDatabase, run } from './database';
+import { all, db, get, initializeDatabase, run } from './database';
 
 const app = express();
 const PORT = Number(process.env.PORT) || 8080;
@@ -25,6 +25,72 @@ const ALUNO_CARGOS = [
   'Cordenador(a) de adolescentes',
   'Cordenador(a) de EBD',
 ];
+
+type ClasseInput = {
+  nome_classe: string;
+  professor_oficial_id: number | null;
+  professor_auxiliar_1_id: number | null;
+  professor_auxiliar_2_id: number | null;
+};
+
+type ClasseRecord = ClasseInput & {
+  id: number;
+  professor_oficial_nome: string | null;
+  professor_auxiliar_1_nome: string | null;
+  professor_auxiliar_2_nome: string | null;
+};
+
+const CLASSE_SELECT = `SELECT c.id, c.nome_classe,
+                              c.professor_oficial_id, po.nome AS professor_oficial_nome,
+                              c.professor_auxiliar_1_id, pa1.nome AS professor_auxiliar_1_nome,
+                              c.professor_auxiliar_2_id, pa2.nome AS professor_auxiliar_2_nome
+                       FROM classes c
+                       LEFT JOIN alunos po ON po.id = c.professor_oficial_id
+                       LEFT JOIN alunos pa1 ON pa1.id = c.professor_auxiliar_1_id
+                       LEFT JOIN alunos pa2 ON pa2.id = c.professor_auxiliar_2_id`;
+
+function parseClasseInput(body: Record<string, unknown>): ClasseInput | null {
+  const nomeClasse = typeof body.nome_classe === 'string' ? body.nome_classe.trim() : '';
+  if (!nomeClasse) return null;
+
+  const professorIds = [
+    body.professor_oficial_id,
+    body.professor_auxiliar_1_id,
+    body.professor_auxiliar_2_id,
+  ].map((value) => value === '' || value === null || value === undefined ? null : Number(value));
+
+  if (professorIds.some((id) => id !== null && (!Number.isInteger(id) || id <= 0))) {
+    return null;
+  }
+
+  const selectedIds = professorIds.filter((id): id is number => id !== null);
+  if (new Set(selectedIds).size !== selectedIds.length) {
+    return null;
+  }
+
+  return {
+    nome_classe: nomeClasse,
+    professor_oficial_id: professorIds[0],
+    professor_auxiliar_1_id: professorIds[1],
+    professor_auxiliar_2_id: professorIds[2],
+  };
+}
+
+async function classeProfessoresExistem(classe: ClasseInput): Promise<boolean> {
+  const ids = [
+    classe.professor_oficial_id,
+    classe.professor_auxiliar_1_id,
+    classe.professor_auxiliar_2_id,
+  ].filter((id): id is number => id !== null);
+
+  if (ids.length === 0) return true;
+
+  const professores = await all<{ id: number }>(
+    'SELECT id FROM alunos WHERE cargo = ? AND id = ANY(?::int[])',
+    ['Professor(a)', ids],
+  );
+  return professores.length === ids.length;
+}
 
 app.use(express.json({ limit: '1mb' }));
 
@@ -202,14 +268,25 @@ app.get('/api/usuarios', async (req: Request, res: Response) => {
 
 app.get('/api/classes', async (_req: Request, res: Response) => {
   try {
-    const classes = await all<{ id: number; nome_classe: string }>(
-      'SELECT id, nome_classe FROM classes ORDER BY nome_classe ASC',
-    );
+    const classes = await all<ClasseRecord>(`${CLASSE_SELECT} ORDER BY c.nome_classe ASC`);
 
-    res.json(classes);
+    return res.json(classes);
   } catch (error) {
     console.error('Erro ao buscar classes:', error);
-    res.status(500).json({ error: 'Não foi possível listar as classes.' });
+    return res.status(500).json({ error: 'Não foi possível listar as classes.' });
+  }
+});
+
+app.get('/api/professores', async (_req: Request, res: Response) => {
+  try {
+    const professores = await all<{ id: number; nome: string }>(
+      "SELECT id, nome FROM alunos WHERE cargo = ? ORDER BY nome ASC",
+      ['Professor(a)'],
+    );
+    return res.json(professores);
+  } catch (error) {
+    console.error('Erro ao buscar professores:', error);
+    return res.status(500).json({ error: 'Não foi possível listar os professores.' });
   }
 });
 
@@ -320,20 +397,32 @@ app.delete('/api/cargos/:id', async (req: Request, res: Response) => {
 
 app.post('/api/classes', async (req: Request, res: Response) => {
   try {
-    const { nome_classe } = req.body ?? {};
-    const nomeClasse = typeof nome_classe === 'string' ? nome_classe.trim() : '';
-
-    if (!nomeClasse) {
-      return res.status(400).json({ error: 'O nome da turma é obrigatório.' });
+    const classe = parseClasseInput(req.body ?? {});
+    if (!classe) {
+      return res.status(400).json({ error: 'Informe um nome válido e professores sem duplicidade.' });
     }
 
-    const existente = await get<{ id: number }>('SELECT id FROM classes WHERE nome_classe = ?', [nomeClasse]);
+    if (!(await classeProfessoresExistem(classe))) {
+      return res.status(400).json({ error: 'Selecione apenas professores cadastrados com o cargo Professor(a).' });
+    }
+
+    const existente = await get<{ id: number }>('SELECT id FROM classes WHERE nome_classe = ?', [classe.nome_classe]);
     if (existente) {
       return res.status(409).json({ error: 'Já existe uma turma com este nome.' });
     }
 
-    const created = await run('INSERT INTO classes (nome_classe) VALUES (?)', [nomeClasse]);
-    const turma = await get<{ id: number; nome_classe: string }>('SELECT id, nome_classe FROM classes WHERE id = ?', [created.lastID]);
+    const created = await run(
+      `INSERT INTO classes (
+         nome_classe, professor_oficial_id, professor_auxiliar_1_id, professor_auxiliar_2_id
+       ) VALUES (?, ?, ?, ?)`,
+      [
+        classe.nome_classe,
+        classe.professor_oficial_id,
+        classe.professor_auxiliar_1_id,
+        classe.professor_auxiliar_2_id,
+      ],
+    );
+    const turma = await get<ClasseRecord>(`${CLASSE_SELECT} WHERE c.id = ?`, [created.lastID]);
 
     return res.status(201).json({
       message: 'Turma cadastrada com sucesso.',
@@ -342,6 +431,58 @@ app.post('/api/classes', async (req: Request, res: Response) => {
   } catch (error) {
     console.error('Erro ao criar turma:', error);
     return res.status(500).json({ error: 'Não foi possível cadastrar a turma.' });
+  }
+});
+
+app.put('/api/classes/:id', async (req: Request, res: Response) => {
+  try {
+    const classeId = Number(req.params.id);
+    if (!Number.isInteger(classeId) || classeId <= 0) {
+      return res.status(400).json({ error: 'ID da turma inválido.' });
+    }
+
+    const classe = parseClasseInput(req.body ?? {});
+    if (!classe) {
+      return res.status(400).json({ error: 'Informe um nome válido e professores sem duplicidade.' });
+    }
+
+    if (!(await classeProfessoresExistem(classe))) {
+      return res.status(400).json({ error: 'Selecione apenas professores cadastrados com o cargo Professor(a).' });
+    }
+
+    const classeExiste = await get<{ id: number }>('SELECT id FROM classes WHERE id = ?', [classeId]);
+    if (!classeExiste) {
+      return res.status(404).json({ error: 'Turma não encontrada.' });
+    }
+
+    const nomeExistente = await get<{ id: number }>(
+      'SELECT id FROM classes WHERE nome_classe = ? AND id <> ?',
+      [classe.nome_classe, classeId],
+    );
+    if (nomeExistente) {
+      return res.status(409).json({ error: 'Já existe uma turma com este nome.' });
+    }
+
+    await run(
+      `UPDATE classes
+       SET nome_classe = ?, professor_oficial_id = ?,
+           professor_auxiliar_1_id = ?, professor_auxiliar_2_id = ?
+       WHERE id = ?`,
+      [
+        classe.nome_classe,
+        classe.professor_oficial_id,
+        classe.professor_auxiliar_1_id,
+        classe.professor_auxiliar_2_id,
+        classeId,
+      ],
+    );
+
+    const turma = await get<ClasseRecord>(`${CLASSE_SELECT} WHERE c.id = ?`, [classeId]);
+
+    return res.json({ message: 'Turma atualizada com sucesso.', id: classeId, turma });
+  } catch (error) {
+    console.error('Erro ao atualizar turma:', error);
+    return res.status(500).json({ error: 'Não foi possível atualizar a turma.' });
   }
 });
 
@@ -533,6 +674,36 @@ app.post('/api/alunos', async (req: Request, res: Response) => {
   }
 });
 
+app.get('/api/alunos/classe/:classe_id', async (req: Request, res: Response) => {
+  try {
+    const classeId = Number(req.params.classe_id);
+    if (!Number.isInteger(classeId) || classeId <= 0) {
+      return res.status(400).json({ error: 'ID da turma inválido.' });
+    }
+
+    const alunos = await all<{
+      id: number;
+      nome: string;
+      idade: number;
+      cargo: string;
+      classe_id: number;
+      classe_nome: string;
+    }>(
+      `SELECT a.id, a.nome, a.idade, a.cargo, a.classe_id, c.nome_classe AS classe_nome
+       FROM alunos a
+       INNER JOIN classes c ON c.id = a.classe_id
+       WHERE a.classe_id = ?
+       ORDER BY a.nome ASC`,
+      [classeId],
+    );
+
+    return res.json(alunos);
+  } catch (error) {
+    console.error('Erro ao buscar alunos da turma:', error);
+    return res.status(500).json({ error: 'Não foi possível listar os alunos da turma.' });
+  }
+});
+
 app.get('/api/alunos', async (_req: Request, res: Response) => {
   try {
     const alunos = await all<{
@@ -632,84 +803,121 @@ app.delete('/api/alunos/:id', async (req: Request, res: Response) => {
   }
 });
 
-app.post('/api/frequencias', async (req: Request, res: Response) => {
+app.get('/api/frequencias', async (req: Request, res: Response) => {
   try {
-    const { aluno_id, classe_id, presente, data_aula } = req.body ?? {};
-
-    const alunoId = Number(aluno_id);
-    const classeId = Number(classe_id);
-    const dataAula = typeof data_aula === 'string' ? data_aula.trim() : '';
-    const presenteValido = presente === true || presente === false || presente === 1 || presente === 0 ||
-      presente === '1' || presente === '0' || presente === 'true' || presente === 'false';
-    const presenteValue = presente === true || presente === 1 || presente === '1' || presente === 'true';
-
-    if (!Number.isInteger(alunoId) || alunoId <= 0) {
-      return res.status(400).json({ error: 'O campo aluno_id é obrigatório e deve ser um número válido.' });
-    }
-
-    if (!Number.isInteger(classeId) || classeId <= 0) {
-      return res.status(400).json({ error: 'O campo classe_id é obrigatório e deve ser um número válido.' });
-    }
-
-    if (!presenteValido) {
-      return res.status(400).json({ error: 'Informe se o aluno esteve presente ou faltou.' });
-    }
-
+    const classeId = Number(req.query.classe_id);
+    const dataAula = typeof req.query.data_aula === 'string' ? req.query.data_aula : '';
     const dataAulaDate = /^\d{4}-\d{2}-\d{2}$/.test(dataAula)
       ? new Date(`${dataAula}T00:00:00.000Z`)
       : null;
 
+    if (!Number.isInteger(classeId) || classeId <= 0) {
+      return res.status(400).json({ error: 'ID da turma inválido.' });
+    }
     if (!dataAulaDate || Number.isNaN(dataAulaDate.getTime()) || dataAulaDate.toISOString().slice(0, 10) !== dataAula) {
       return res.status(400).json({ error: 'Informe uma data válida para a aula.' });
     }
 
-    if (dataAulaDate.getUTCDay() !== 0) {
-      return res.status(400).json({ error: 'A frequência da EBD só pode ser registrada em domingos.' });
-    }
-
-    const alunoExiste = await get<{ id: number; classe_id: number }>('SELECT id, classe_id FROM alunos WHERE id = ?', [alunoId]);
-    const classeExiste = await get<{ id: number }>('SELECT id FROM classes WHERE id = ?', [classeId]);
-
-    if (!alunoExiste) {
-      return res.status(404).json({ error: 'Aluno não encontrado.' });
-    }
-
-    if (!classeExiste) {
-      return res.status(404).json({ error: 'Classe não encontrada.' });
-    }
-
-    if (Number(alunoExiste.classe_id) !== classeId) {
-      return res.status(400).json({ error: 'A turma selecionada não corresponde à turma atual do aluno.' });
-    }
-
-    const registro = await run(
-      `INSERT INTO frequencias (data_aula, aluno_id, classe_id, presente)
-       VALUES (?, ?, ?, ?)
-       ON CONFLICT (data_aula, aluno_id, classe_id)
-       DO UPDATE SET presente = EXCLUDED.presente`,
-      [dataAula, alunoId, classeId, presenteValue ? 1 : 0],
-    );
-
-    const frequenciaCriada = await get<{
-      id: number;
-      data_aula: string;
+    const frequencias = await all<{
       aluno_id: number;
-      classe_id: number;
       presente: number;
     }>(
-      `SELECT id, data_aula, aluno_id, classe_id, presente
+      `SELECT aluno_id, presente
        FROM frequencias
-       WHERE id = ?`,
-      [registro.lastID],
+       WHERE classe_id = ? AND data_aula = ?
+       ORDER BY aluno_id ASC`,
+      [classeId, dataAula],
     );
 
-    return res.status(200).json({
-      message: 'Frequência do domingo salva com sucesso.',
-      ...frequenciaCriada,
+    return res.json(frequencias);
+  } catch (error) {
+    console.error('Erro ao buscar frequência da turma:', error);
+    return res.status(500).json({ error: 'Não foi possível carregar a frequência desta turma.' });
+  }
+});
+
+app.post('/api/frequencias/lote', async (req: Request, res: Response) => {
+  const { classe_id, data_aula, registros } = req.body ?? {};
+  const classeId = Number(classe_id);
+  const dataAula = typeof data_aula === 'string' ? data_aula.trim() : '';
+  const dataAulaDate = /^\d{4}-\d{2}-\d{2}$/.test(dataAula)
+    ? new Date(`${dataAula}T00:00:00.000Z`)
+    : null;
+
+  if (!Number.isInteger(classeId) || classeId <= 0) {
+    return res.status(400).json({ error: 'O campo classe_id é obrigatório e deve ser um número válido.' });
+  }
+  if (!dataAulaDate || Number.isNaN(dataAulaDate.getTime()) || dataAulaDate.toISOString().slice(0, 10) !== dataAula) {
+    return res.status(400).json({ error: 'Informe uma data válida para a aula.' });
+  }
+  if (!Array.isArray(registros) || registros.length === 0) {
+    return res.status(400).json({ error: 'Informe os registros de frequência da turma.' });
+  }
+
+  const registrosNormalizados: Array<{ alunoId: number; presente: number }> = [];
+  const alunoIds = new Set<number>();
+  for (const registro of registros) {
+    const alunoId = Number(registro?.aluno_id);
+    const presenteValue = registro?.presente;
+    const presenteValido = presenteValue === true || presenteValue === false || presenteValue === 1 || presenteValue === 0;
+    if (!Number.isInteger(alunoId) || alunoId <= 0 || !presenteValido) {
+      return res.status(400).json({ error: 'Cada registro deve conter um aluno_id válido e presença 1 ou 0.' });
+    }
+    if (alunoIds.has(alunoId)) {
+      return res.status(400).json({ error: 'A lista contém alunos duplicados.' });
+    }
+    alunoIds.add(alunoId);
+    registrosNormalizados.push({ alunoId, presente: presenteValue === true || presenteValue === 1 ? 1 : 0 });
+  }
+
+  let client: import('pg').PoolClient | null = null;
+  try {
+    client = await db.connect();
+    await client.query('BEGIN');
+
+    const classeExiste = await client.query('SELECT id FROM classes WHERE id = $1', [classeId]);
+    if (classeExiste.rowCount === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Turma não encontrada.' });
+    }
+
+    const alunosDaClasse = await client.query('SELECT id FROM alunos WHERE classe_id = $1', [classeId]);
+    const idsDaClasse = new Set(alunosDaClasse.rows.map((aluno: { id: number }) => Number(aluno.id)));
+    if (
+      idsDaClasse.size !== registrosNormalizados.length ||
+      registrosNormalizados.some((registro) => !idsDaClasse.has(registro.alunoId))
+    ) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'Envie exatamente os alunos matriculados na turma selecionada.' });
+    }
+
+    for (const registro of registrosNormalizados) {
+      await client.query(
+        `INSERT INTO frequencias (data_aula, aluno_id, classe_id, presente)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (data_aula, aluno_id, classe_id)
+         DO UPDATE SET presente = EXCLUDED.presente`,
+        [dataAula, registro.alunoId, classeId, registro.presente],
+      );
+    }
+
+    await client.query('COMMIT');
+    return res.json({
+      message: 'Frequência da turma salva com sucesso.',
+      classe_id: classeId,
+      data_aula: dataAula,
+      registros_salvos: registrosNormalizados.length,
     });
   } catch (error) {
-    console.error('Erro ao registrar frequência:', error);
-    return res.status(500).json({ error: 'Não foi possível registrar a frequência no banco de dados.' });
+    try {
+      await client?.query('ROLLBACK');
+    } catch (rollbackError) {
+      console.error('Erro ao desfazer transação de frequência:', rollbackError);
+    }
+    console.error('Erro ao salvar frequência da turma:', error);
+    return res.status(500).json({ error: 'Não foi possível salvar a frequência da turma.' });
+  } finally {
+    client?.release();
   }
 });
 
@@ -977,6 +1185,27 @@ app.get('/api/relatorios/geral', async (_req: Request, res: Response) => {
        ORDER BY a.nome ASC`,
     );
 
+    const frequencias = await all<{
+       data_aula: string;
+       classe_id: number;
+       classe_nome: string;
+       aluno_id: number;
+       aluno_nome: string;
+       presente: number;
+    }>(
+       `SELECT TO_CHAR(f.data_aula, 'YYYY-MM-DD') AS data_aula,
+               c.id AS classe_id,
+               c.nome_classe AS classe_nome,
+               a.id AS aluno_id,
+               a.nome AS aluno_nome,
+               f.presente
+        FROM frequencias f
+        INNER JOIN alunos a ON a.id = f.aluno_id
+        INNER JOIN classes c ON c.id = f.classe_id
+        WHERE EXTRACT(DOW FROM f.data_aula) = 0
+        ORDER BY c.nome_classe ASC, f.data_aula ASC, a.nome ASC`,
+    );
+
     const totalAlunos = alunos.length;
     const totalPresencas = alunos.reduce((acc, aluno) => acc + Number(aluno.presencas ?? 0), 0);
     const totalFaltas = alunos.reduce((acc, aluno) => acc + Number(aluno.faltas ?? 0), 0);
@@ -988,6 +1217,7 @@ app.get('/api/relatorios/geral', async (_req: Request, res: Response) => {
       period_label: 'Geral anual',
       turmas,
       alunos,
+      frequencias,
       resumo: {
         totalAlunos,
         totalClasses: turmas.length,
