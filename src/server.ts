@@ -49,6 +49,68 @@ const CLASSE_SELECT = `SELECT c.id, c.nome_classe,
                        LEFT JOIN alunos pa1 ON pa1.id = c.professor_auxiliar_1_id
                        LEFT JOIN alunos pa2 ON pa2.id = c.professor_auxiliar_2_id`;
 
+type AttendanceFilters = {
+  year: number | null;
+  quarter: number | null;
+};
+
+const QUARTER_MONTHS: Record<number, [number, number]> = {
+  1: [1, 3],
+  2: [4, 6],
+  3: [7, 9],
+  4: [10, 12],
+};
+
+function parseAttendanceFilters(yearValue: unknown, quarterValue: unknown):
+  | { filters: AttendanceFilters }
+  | { error: string } {
+  if (
+    (yearValue !== undefined && typeof yearValue !== 'string') ||
+    (quarterValue !== undefined && typeof quarterValue !== 'string')
+  ) {
+    return { error: 'Informe um único valor válido para ano e trimestre.' };
+  }
+  const yearText = typeof yearValue === 'string' ? yearValue : '';
+  const quarterText = typeof quarterValue === 'string' ? quarterValue : '';
+  const year = !yearText || yearText === 'todos' ? null : Number(yearText);
+  const quarter = !quarterText || quarterText === 'todos' ? null : Number(quarterText);
+
+  if (year !== null && (!Number.isInteger(year) || year < 1900 || year > 9999)) {
+    return { error: 'O ano informado é inválido.' };
+  }
+  if (quarter !== null && (!Number.isInteger(quarter) || quarter < 1 || quarter > 4)) {
+    return { error: 'O trimestre deve ser um valor entre 1 e 4 ou "todos".' };
+  }
+
+  return { filters: { year, quarter } };
+}
+
+function attendanceFilterSql(alias: string, filters: AttendanceFilters): { sql: string; params: number[] } {
+  const conditions: string[] = [];
+  const params: number[] = [];
+
+  if (filters.year !== null) {
+    conditions.push(`EXTRACT(YEAR FROM ${alias}.data_aula)::int = ?`);
+    params.push(filters.year);
+  }
+  if (filters.quarter !== null) {
+    const [monthStart, monthEnd] = QUARTER_MONTHS[filters.quarter];
+    conditions.push(`EXTRACT(MONTH FROM ${alias}.data_aula)::int BETWEEN ? AND ?`);
+    params.push(monthStart, monthEnd);
+  }
+
+  return {
+    sql: conditions.length ? ` AND ${conditions.join(' AND ')}` : '',
+    params,
+  };
+}
+
+function reportPeriodLabel(filters: AttendanceFilters): string {
+  const year = filters.year === null ? 'Todos os anos' : String(filters.year);
+  const quarter = filters.quarter === null ? 'Todos os trimestres' : `${filters.quarter}º Trimestre`;
+  return `${year} · ${quarter}`;
+}
+
 function parseClasseInput(body: Record<string, unknown>): ClasseInput | null {
   const nomeClasse = typeof body.nome_classe === 'string' ? body.nome_classe.trim() : '';
   if (!nomeClasse) return null;
@@ -925,38 +987,100 @@ app.get('/api/dashboard/stats', async (_req: Request, res: Response) => {
   try {
     const totalAlunos = await get<{ total: number }>('SELECT COUNT(*) AS total FROM alunos');
     const totalClasses = await get<{ total: number }>('SELECT COUNT(*) AS total FROM classes');
-    const totalFrequencias = await get<{ total: number }>(
-      'SELECT COUNT(*) AS total FROM frequencias WHERE EXTRACT(DOW FROM data_aula) = 0',
+    const latestAttendance = await get<{ data_referencia: string | null }>(
+      `SELECT TO_CHAR(MAX(data_aula), 'YYYY-MM-DD') AS data_referencia
+       FROM frequencias`,
     );
-    const presencas = await get<{ total: number }>(
-      'SELECT COUNT(*) AS total FROM frequencias WHERE presente = 1 AND EXTRACT(DOW FROM data_aula) = 0',
-    );
-    const faltas = await get<{ total: number }>(
-      'SELECT COUNT(*) AS total FROM frequencias WHERE presente = 0 AND EXTRACT(DOW FROM data_aula) = 0',
-    );
+    let inicioSemana: string | null = null;
+    let fimSemana: string | null = null;
+    let indicadores: Array<{
+      id: number;
+      nome_classe: string;
+      data_referencia: string | null;
+      total_registros: number;
+      presencas: number;
+      taxa_presenca: number;
+    }> = [];
+
+    if (latestAttendance?.data_referencia) {
+      const referencia = new Date(`${latestAttendance.data_referencia}T00:00:00.000Z`);
+      const inicio = new Date(referencia);
+      inicio.setUTCDate(inicio.getUTCDate() - ((inicio.getUTCDay() + 6) % 7));
+      const fim = new Date(inicio);
+      fim.setUTCDate(fim.getUTCDate() + 6);
+      inicioSemana = inicio.toISOString().slice(0, 10);
+      fimSemana = fim.toISOString().slice(0, 10);
+
+      indicadores = await all<{
+        id: number;
+        nome_classe: string;
+        data_referencia: string | null;
+        total_registros: number;
+        presencas: number;
+        taxa_presenca: number;
+      }>(
+        `SELECT c.id,
+                c.nome_classe,
+                TO_CHAR(MAX(f.data_aula), 'YYYY-MM-DD') AS data_referencia,
+                COUNT(f.id) AS total_registros,
+                COALESCE(SUM(CASE WHEN f.presente = 1 THEN 1 ELSE 0 END), 0) AS presencas,
+                ROUND(COALESCE(
+                  SUM(CASE WHEN f.presente = 1 THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(f.id), 0),
+                  0
+                ), 2) AS taxa_presenca
+         FROM classes c
+         LEFT JOIN frequencias f ON f.classe_id = c.id
+           AND f.data_aula BETWEEN ? AND ?
+         GROUP BY c.id, c.nome_classe
+         ORDER BY c.nome_classe ASC`,
+        [inicioSemana, fimSemana],
+      );
+    }
+
+    const totalFrequenciasNumero = indicadores.reduce((total, classe) => total + Number(classe.total_registros ?? 0), 0);
+    const presencasNumero = indicadores.reduce((total, classe) => total + Number(classe.presencas ?? 0), 0);
+    const faltasNumero = totalFrequenciasNumero - presencasNumero;
 
     const totalAlunosNumero = Number(totalAlunos?.total ?? 0);
     const totalClassesNumero = Number(totalClasses?.total ?? 0);
-    const totalFrequenciasNumero = Number(totalFrequencias?.total ?? 0);
-    const presencasNumero = Number(presencas?.total ?? 0);
-    const faltasNumero = Number(faltas?.total ?? 0);
     const taxaPresenca = totalFrequenciasNumero > 0 ? Number(((presencasNumero / totalFrequenciasNumero) * 100).toFixed(2)) : 0;
 
-    res.json({
+    return res.json({
       totalAlunos: totalAlunosNumero,
       totalClasses: totalClassesNumero,
       totalFrequencias: totalFrequenciasNumero,
       presencas: presencasNumero,
       faltas: faltasNumero,
       taxaPresenca,
+      semana: {
+        inicio: inicioSemana,
+        fim: fimSemana,
+        dataReferencia: latestAttendance?.data_referencia ?? null,
+        indicadores,
+      },
     });
   } catch (error) {
     console.error('Erro ao obter estatísticas do dashboard:', error);
-    res.status(500).json({ error: 'Não foi possível carregar as estatísticas do dashboard.' });
+    return res.status(500).json({ error: 'Não foi possível carregar as estatísticas do dashboard.' });
   }
 });
 
-async function getSundayAttendanceHistory(alunoId: number) {
+app.get('/api/relatorios/anos', async (_req: Request, res: Response) => {
+  try {
+    const anos = await all<{ ano: number }>(
+      `SELECT DISTINCT EXTRACT(YEAR FROM data_aula)::int AS ano
+       FROM frequencias
+       ORDER BY ano DESC`,
+    );
+    return res.json(anos.map((item) => Number(item.ano)));
+  } catch (error) {
+    console.error('Erro ao buscar anos com frequência registrada:', error);
+    return res.status(500).json({ error: 'Não foi possível carregar os anos disponíveis.' });
+  }
+});
+
+async function getAttendanceHistory(alunoId: number, filters: AttendanceFilters) {
+  const attendanceFilter = attendanceFilterSql('f', filters);
   return all<{
     data_aula: string;
     presente: number;
@@ -966,18 +1090,22 @@ async function getSundayAttendanceHistory(alunoId: number) {
      FROM frequencias f
      INNER JOIN classes c ON c.id = f.classe_id
      WHERE f.aluno_id = ?
-       AND EXTRACT(DOW FROM f.data_aula) = 0
+       ${attendanceFilter.sql}
      ORDER BY f.data_aula DESC, f.id DESC`,
-    [alunoId],
+    [alunoId, ...attendanceFilter.params],
   );
 }
 
 app.get('/api/relatorios/aluno', async (req: Request, res: Response) => {
   try {
     const nomeConsulta = typeof req.query.nome === 'string' ? req.query.nome.trim() : '';
+    const filterResult = parseAttendanceFilters(req.query.ano, req.query.trimestre);
 
     if (!nomeConsulta) {
       return res.status(400).json({ error: 'Informe o nome do aluno para consultar o relatório.' });
+    }
+    if ('error' in filterResult) {
+      return res.status(400).json({ error: filterResult.error });
     }
 
     const aluno = await get<{
@@ -999,7 +1127,7 @@ app.get('/api/relatorios/aluno', async (req: Request, res: Response) => {
       return res.status(404).json({ error: 'Aluno não encontrado para o filtro informado.' });
     }
 
-    const historicoFrequencia = await getSundayAttendanceHistory(aluno.id);
+    const historicoFrequencia = await getAttendanceHistory(aluno.id, filterResult.filters);
     const totalAulasNumero = historicoFrequencia.length;
     const totalPresencasNumero = historicoFrequencia.filter((frequencia) => Number(frequencia.presente) === 1).length;
     const totalFaltasNumero = totalAulasNumero - totalPresencasNumero;
@@ -1028,9 +1156,13 @@ app.get('/api/relatorios/aluno', async (req: Request, res: Response) => {
 app.get('/api/relatorios/aluno/:id', async (req: Request, res: Response) => {
   try {
     const alunoId = Number(req.params.id);
+    const filterResult = parseAttendanceFilters(req.query.ano, req.query.trimestre);
 
     if (!Number.isInteger(alunoId) || alunoId <= 0) {
       return res.status(400).json({ error: 'ID do aluno inválido.' });
+    }
+    if ('error' in filterResult) {
+      return res.status(400).json({ error: filterResult.error });
     }
 
     const aluno = await get<{
@@ -1050,7 +1182,7 @@ app.get('/api/relatorios/aluno/:id', async (req: Request, res: Response) => {
       return res.status(404).json({ error: 'Aluno não encontrado.' });
     }
 
-    const historicoFrequencia = await getSundayAttendanceHistory(alunoId);
+    const historicoFrequencia = await getAttendanceHistory(alunoId, filterResult.filters);
     const totalAulasNumero = historicoFrequencia.length;
     const totalPresencasNumero = historicoFrequencia.filter((frequencia) => Number(frequencia.presente) === 1).length;
     const totalFaltasNumero = totalAulasNumero - totalPresencasNumero;
@@ -1077,15 +1209,20 @@ app.get('/api/relatorios/aluno/:id', async (req: Request, res: Response) => {
 app.get('/api/relatorios/classe/:classe_id', async (req: Request, res: Response) => {
   try {
     const classeId = Number(req.params.classe_id);
+    const filterResult = parseAttendanceFilters(req.query.ano, req.query.trimestre);
 
     if (!Number.isInteger(classeId) || classeId <= 0) {
       return res.status(400).json({ error: 'ID da turma inválido.' });
+    }
+    if ('error' in filterResult) {
+      return res.status(400).json({ error: filterResult.error });
     }
 
     const classe = await get<{ id: number; nome_classe: string }>('SELECT id, nome_classe FROM classes WHERE id = ?', [classeId]);
     if (!classe) {
       return res.status(404).json({ error: 'Turma não encontrada.' });
     }
+    const attendanceFilter = attendanceFilterSql('f', filterResult.filters);
 
     const alunos = await all<{
       id: number;
@@ -1109,11 +1246,11 @@ app.get('/api/relatorios/classe/:classe_id', async (req: Request, res: Response)
        FROM alunos a
        LEFT JOIN frequencias f ON f.aluno_id = a.id
        AND f.classe_id = ?
-       AND EXTRACT(DOW FROM f.data_aula) = 0
+       ${attendanceFilter.sql}
        WHERE a.classe_id = ?
        GROUP BY a.id, a.nome
        ORDER BY a.nome ASC`,
-      [classeId, classeId],
+      [classeId, ...attendanceFilter.params, classeId],
     );
 
     const totalAlunos = alunos.length;
@@ -1133,8 +1270,14 @@ app.get('/api/relatorios/classe/:classe_id', async (req: Request, res: Response)
   }
 });
 
-app.get('/api/relatorios/geral', async (_req: Request, res: Response) => {
+app.get('/api/relatorios/geral', async (req: Request, res: Response) => {
   try {
+    const filterResult = parseAttendanceFilters(req.query.ano, req.query.trimestre);
+    if ('error' in filterResult) {
+      return res.status(400).json({ error: filterResult.error });
+    }
+    const attendanceFilter = attendanceFilterSql('f', filterResult.filters);
+
     const turmas = await all<{
       id: number;
       nome_classe: string;
@@ -1151,14 +1294,16 @@ app.get('/api/relatorios/geral', async (_req: Request, res: Response) => {
        LEFT JOIN alunos a ON a.classe_id = c.id
        LEFT JOIN frequencias f ON f.aluno_id = a.id
        AND f.classe_id = c.id
-       AND EXTRACT(DOW FROM f.data_aula) = 0
+       ${attendanceFilter.sql}
        GROUP BY c.id, c.nome_classe
        ORDER BY c.nome_classe ASC`,
+      attendanceFilter.params,
     );
 
     const alunos = await all<{
       id: number;
       nome: string;
+      classe_id: number;
       classe_nome: string;
       total_aulas: number;
       presencas: number;
@@ -1168,6 +1313,7 @@ app.get('/api/relatorios/geral', async (_req: Request, res: Response) => {
     }>(
       `SELECT a.id,
               a.nome,
+              a.classe_id,
               c.nome_classe AS classe_nome,
               COUNT(f.id) AS total_aulas,
               COALESCE(SUM(CASE WHEN f.presente = 1 THEN 1 ELSE 0 END), 0) AS presencas,
@@ -1180,9 +1326,10 @@ app.get('/api/relatorios/geral', async (_req: Request, res: Response) => {
        FROM alunos a
        INNER JOIN classes c ON c.id = a.classe_id
        LEFT JOIN frequencias f ON f.aluno_id = a.id
-       AND EXTRACT(DOW FROM f.data_aula) = 0
+       ${attendanceFilter.sql}
        GROUP BY a.id, a.nome, c.nome_classe
        ORDER BY a.nome ASC`,
+      attendanceFilter.params,
     );
 
     const frequencias = await all<{
@@ -1202,8 +1349,9 @@ app.get('/api/relatorios/geral', async (_req: Request, res: Response) => {
         FROM frequencias f
         INNER JOIN alunos a ON a.id = f.aluno_id
         INNER JOIN classes c ON c.id = f.classe_id
-        WHERE EXTRACT(DOW FROM f.data_aula) = 0
+        WHERE 1 = 1 ${attendanceFilter.sql}
         ORDER BY c.nome_classe ASC, f.data_aula ASC, a.nome ASC`,
+       attendanceFilter.params,
     );
 
     const totalAlunos = alunos.length;
@@ -1214,7 +1362,9 @@ app.get('/api/relatorios/geral', async (_req: Request, res: Response) => {
       : 0;
 
     return res.json({
-      period_label: 'Geral anual',
+      ano: filterResult.filters.year,
+      trimestre: filterResult.filters.quarter,
+      period_label: reportPeriodLabel(filterResult.filters),
       turmas,
       alunos,
       frequencias,
@@ -1234,21 +1384,13 @@ app.get('/api/relatorios/geral', async (_req: Request, res: Response) => {
 
 app.get('/api/relatorios/trimestre/:trimestre', async (req: Request, res: Response) => {
   try {
-    const trimestre = Number(req.params.trimestre);
-
-    if (!Number.isInteger(trimestre) || trimestre < 1 || trimestre > 4) {
-      return res.status(400).json({ error: 'O trimestre deve ser um valor entre 1 e 4.' });
+    const trimestre = req.params.trimestre === '0' ? 'todos' : req.params.trimestre;
+    const filterResult = parseAttendanceFilters(req.query.ano, trimestre);
+    if ('error' in filterResult) {
+      return res.status(400).json({ error: filterResult.error });
     }
-
-    const trimestreConfig = {
-      1: { label: '1º Trimestre (Jan / Fev / Mar)', meses: [1, 2, 3] },
-      2: { label: '2º Trimestre (Abr / Mai / Jun)', meses: [4, 5, 6] },
-      3: { label: '3º Trimestre (Jul / Ago / Set)', meses: [7, 8, 9] },
-      4: { label: '4º Trimestre (Out / Nov / Dez)', meses: [10, 11, 12] },
-    };
-
-    const config = trimestreConfig[trimestre as keyof typeof trimestreConfig];
-    const [mesInicio, mesFim] = [config.meses[0], config.meses[2]];
+    const filters = filterResult.filters;
+    const attendanceFilter = attendanceFilterSql('f', filters);
 
     const turmas = await all<{
       id: number;
@@ -1266,11 +1408,10 @@ app.get('/api/relatorios/trimestre/:trimestre', async (req: Request, res: Respon
        LEFT JOIN alunos a ON a.classe_id = c.id
        LEFT JOIN frequencias f ON f.aluno_id = a.id
        AND f.classe_id = c.id
-       AND EXTRACT(DOW FROM f.data_aula) = 0
-       AND EXTRACT(MONTH FROM f.data_aula)::int BETWEEN ? AND ?
+       ${attendanceFilter.sql}
        GROUP BY c.id, c.nome_classe
        ORDER BY c.nome_classe ASC`,
-      [mesInicio, mesFim],
+      attendanceFilter.params,
     );
 
     const alunos = await all<{
@@ -1297,11 +1438,10 @@ app.get('/api/relatorios/trimestre/:trimestre', async (req: Request, res: Respon
        FROM alunos a
        INNER JOIN classes c ON c.id = a.classe_id
        LEFT JOIN frequencias f ON f.aluno_id = a.id
-       AND EXTRACT(DOW FROM f.data_aula) = 0
-       AND EXTRACT(MONTH FROM f.data_aula)::int BETWEEN ? AND ?
+       ${attendanceFilter.sql}
        GROUP BY a.id, a.nome, c.nome_classe
        ORDER BY a.nome ASC`,
-      [mesInicio, mesFim],
+      attendanceFilter.params,
     );
 
     const totalAlunos = alunos.length;
@@ -1312,8 +1452,9 @@ app.get('/api/relatorios/trimestre/:trimestre', async (req: Request, res: Respon
       : 0;
 
     return res.json({
-      periodo: trimestre,
-      period_label: config.label,
+      periodo: filters.quarter,
+      ano: filters.year,
+      period_label: reportPeriodLabel(filters),
       turmas,
       alunos,
       resumo: {

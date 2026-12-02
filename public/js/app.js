@@ -10,6 +10,7 @@ import {
   getAgendas,
   getAlunos,
   getAlunosPorClasse,
+  getAttendanceYears,
   getCargos,
   getClasses,
   getDashboardStats,
@@ -32,12 +33,20 @@ import {
 import { LOGO_CONFIG, createLogoMarkup, getLogoConfig } from './logo-config.js';
 
 const state = {
-  trimestre: 1,
   attendanceLoadId: 0,
   presenceBound: false,
+  reportControlsBound: false,
   classesBound: false,
+  dashboardDetailsBound: false,
   classes: [],
   professores: [],
+  dashboardWeekReference: null,
+  dashboardWeekIndicators: [],
+  reportCache: {
+    aluno: null,
+    classe: null,
+    geral: null,
+  },
 };
 
 const ALUNO_CARGOS = [
@@ -217,6 +226,44 @@ navItems.forEach((item) => {
   });
 });
 
+function renderDashboardWeek(stats) {
+  const range = document.querySelector('#dashboardWeekRange');
+  const chart = document.querySelector('#dashboardWeekIndicators');
+  const week = stats?.semana;
+  const indicators = week?.indicadores || [];
+  const totalRecords = indicators.reduce((total, item) => total + Number(item.total_registros || 0), 0);
+
+  state.dashboardWeekReference = week?.dataReferencia || null;
+  state.dashboardWeekIndicators = indicators;
+
+  if (range) {
+    range.textContent = week?.inicio && week?.fim
+      ? `Semana mais recente com registros: ${formatAttendanceDate(week.inicio)} a ${formatAttendanceDate(week.fim)} · referência ${formatAttendanceDate(week.dataReferencia)}`
+      : 'Nenhuma semana com chamada registrada.';
+  }
+
+  if (!chart) return;
+  if (!totalRecords) {
+    chart.innerHTML = '<div class="alert alert-light w-100 mb-0">Ainda não há chamadas registradas para exibir nesta semana.</div>';
+    return;
+  }
+
+  chart.innerHTML = indicators
+    .map((item, index) => {
+      const percent = Math.max(0, Math.min(100, Number(item.taxa_presenca || 0)));
+      const fillClass = `fill-${(index % 5) + 1}`;
+      return `
+        <div class="bar-group">
+          <span class="bar-label">${escapeHtml(item.nome_classe)}</span>
+          <div class="bar-track"><span class="bar ${fillClass}" style="height: ${percent}%"></span></div>
+          <strong>${formatPercent(percent)}</strong>
+          <small class="text-muted">${Number(item.presencas || 0)}/${Number(item.total_registros || 0)}</small>
+        </div>
+      `;
+    })
+    .join('');
+}
+
 async function loadDashboardStats() {
   try {
     const stats = await getDashboardStats();
@@ -236,6 +283,7 @@ async function loadDashboardStats() {
     if (reportTaxa) reportTaxa.textContent = `${stats.taxaPresenca ?? 0}%`;
     if (reportAlunos) reportAlunos.textContent = stats.totalAlunos ?? 0;
     if (reportTurmas) reportTurmas.textContent = stats.totalClasses ?? 0;
+    renderDashboardWeek(stats);
 
     return stats;
   } catch (error) {
@@ -243,6 +291,31 @@ async function loadDashboardStats() {
     showToast('Não foi possível carregar as estatísticas do dashboard.', 'error');
     return null;
   }
+}
+
+function bindDashboardDetailsButton() {
+  if (state.dashboardDetailsBound) return;
+  state.dashboardDetailsBound = true;
+
+  document.querySelector('#btnDashboardAttendanceDetails')?.addEventListener('click', () => {
+    const dateInput = document.querySelector('#data-aula-chamada');
+    const classSelect = document.querySelector('#select-classe-chamada');
+    const latestClass = state.dashboardWeekIndicators.find((item) => Number(item.total_registros) > 0);
+
+    if (latestClass && classSelect) {
+      classSelect.value = String(latestClass.id);
+      if (latestClass.data_referencia && dateInput) {
+        dateInput.value = latestClass.data_referencia;
+      }
+    }
+
+    activateSection('frequencia');
+    if (latestClass?.data_referencia && dateInput) {
+      loadAttendanceRoster();
+    } else {
+      showToast('Ainda não há uma chamada recente para detalhar.', 'info');
+    }
+  });
 }
 
 function bindEditAlunoButtons() {
@@ -400,14 +473,47 @@ function formatPercent(value) {
   return `${numericValue.toFixed(2)}%`;
 }
 
-function renderRelatorioAluno(report) {
+function normalizedReportSearch(value = '') {
+  return String(value).trim().toLocaleLowerCase('pt-BR');
+}
+
+function matchesReportSearch(search, ...values) {
+  return !search || values.some((value) => String(value ?? '').toLocaleLowerCase('pt-BR').includes(search));
+}
+
+function getFilteredGeneralReport(report, search) {
+  const alunos = (report?.alunos || []).filter((aluno) =>
+    matchesReportSearch(search, aluno.nome, aluno.classe_nome));
+  const classIds = new Set(alunos.map((aluno) => Number(aluno.classe_id)));
+  const turmas = (report?.turmas || [])
+    .filter((turma) => matchesReportSearch(search, turma.nome_classe) || classIds.has(Number(turma.id)))
+    .map((turma) => {
+      if (!search || matchesReportSearch(search, turma.nome_classe)) return turma;
+      const alunosCorrespondentes = alunos.filter((aluno) => Number(aluno.classe_id) === Number(turma.id));
+      const presencas = alunosCorrespondentes.reduce((total, aluno) => total + Number(aluno.presencas || 0), 0);
+      const totalAulas = alunosCorrespondentes.reduce((total, aluno) =>
+        total + Number(aluno.presencas || 0) + Number(aluno.faltas || 0), 0);
+      return {
+        ...turma,
+        total_alunos: alunosCorrespondentes.length,
+        total_presencas: presencas,
+        media_presenca: totalAulas ? (presencas / totalAulas) * 100 : 0,
+      };
+    });
+  const frequencias = (report?.frequencias || []).filter((item) =>
+    matchesReportSearch(search, item.aluno_nome, item.classe_nome));
+
+  return { alunos, turmas, frequencias };
+}
+
+function renderRelatorioAluno(report, search = '') {
   const tbody = document.querySelector('#relatorioAlunoTableBody');
   const historyBody = document.querySelector('#relatorioAlunoHistoricoBody');
   const card = document.querySelector('#relatorioAlunoSummary');
 
   if (!tbody) return;
 
-  if (!report || !report.aluno) {
+  if (!report || !report.aluno || !matchesReportSearch(search, report.aluno.nome, report.aluno.classe_nome)) {
     tbody.innerHTML = '<tr><td colspan="7" class="text-center text-muted">Nenhum dado disponível.</td></tr>';
     if (historyBody) {
       historyBody.innerHTML = '<tr><td colspan="3" class="text-center text-muted">Selecione um aluno para visualizar o histórico.</td></tr>';
@@ -428,8 +534,8 @@ function renderRelatorioAluno(report) {
 
   tbody.innerHTML = `
     <tr>
-      <td>${report.aluno.nome}</td>
-      <td>${report.aluno.classe_nome || 'Sem turma'}</td>
+      <td>${escapeHtml(report.aluno.nome)}</td>
+      <td>${escapeHtml(report.aluno.classe_nome || 'Sem turma')}</td>
       <td>${report.totalAulas ?? 0}</td>
       <td>${report.totalPresencas ?? 0}</td>
       <td>${report.totalFaltas ?? 0}</td>
@@ -446,7 +552,7 @@ function renderRelatorioAluno(report) {
         return `
           <tr>
             <td>${formatAttendanceDate(frequencia.data_aula)}</td>
-            <td>${frequencia.classe_nome || report.aluno.classe_nome || '—'}</td>
+            <td>${escapeHtml(frequencia.classe_nome || report.aluno.classe_nome || '—')}</td>
             <td><span class="badge ${presente ? 'bg-success' : 'bg-danger'}">${presente ? 'Presente' : 'Faltou'}</span></td>
           </tr>
         `;
@@ -459,12 +565,12 @@ function renderRelatorioAluno(report) {
       <div class="d-flex flex-column flex-md-row justify-content-between align-items-md-center gap-2">
         <div>
           <small class="text-muted d-block">Aluno selecionado</small>
-          <strong>${report.aluno.nome}</strong>
+          <strong>${escapeHtml(report.aluno.nome)}</strong>
         </div>
         <span class="badge ${statusClass}">${statusLabel}</span>
       </div>
       <div class="mt-3">
-        <small class="text-muted d-block">Domingos em que faltou</small>
+        <small class="text-muted d-block">Aulas em que faltou</small>
         <strong>${faltasFormatadas}</strong>
       </div>
     `;
@@ -479,7 +585,7 @@ function formatAttendanceDate(dateValue) {
     : date.toLocaleDateString('pt-BR');
 }
 
-function renderRelatorioClasse(report) {
+function renderRelatorioClasse(report, search = '') {
   const tbody = document.querySelector('#relatorioClasseTableBody');
   const title = document.querySelector('#relatorioClasseTitle');
   const resumo = document.querySelector('#relatorioClasseResumo');
@@ -495,26 +601,33 @@ function renderRelatorioClasse(report) {
 
   if (title) title.textContent = report.classe.nome_classe;
 
+  const classMatches = matchesReportSearch(search, report.classe.nome_classe);
+  const alunos = (report.alunos || []).filter((aluno) => classMatches || matchesReportSearch(search, aluno.nome));
+  const totalAlunos = alunos.length;
+  const mediaFrequencia = totalAlunos > 0
+    ? alunos.reduce((total, aluno) => total + Number(aluno.frequencia || 0), 0) / totalAlunos
+    : 0;
+
   if (resumo) {
     resumo.innerHTML = `
       <div class="row g-3">
         <div class="col-md-4">
           <div class="border rounded p-3 h-100 bg-light-subtle">
             <small class="text-muted">Total de alunos</small>
-            <div class="fs-4 fw-bold">${report.totalAlunos ?? 0}</div>
+            <div class="fs-4 fw-bold">${totalAlunos}</div>
           </div>
         </div>
         <div class="col-md-4">
           <div class="border rounded p-3 h-100 bg-light-subtle">
             <small class="text-muted">Média de frequência</small>
-            <div class="fs-4 fw-bold">${formatPercent(report.mediaFrequencia ?? 0)}</div>
+            <div class="fs-4 fw-bold">${formatPercent(mediaFrequencia)}</div>
           </div>
         </div>
         <div class="col-md-4">
           <div class="border rounded p-3 h-100 bg-light-subtle">
             <small class="text-muted">Situação geral</small>
-            <div class="fs-5 fw-semibold ${Number(report.mediaFrequencia ?? 0) >= 75 ? 'text-success' : 'text-danger'}">
-              ${Number(report.mediaFrequencia ?? 0) >= 75 ? 'Regular' : 'Atenção'}
+            <div class="fs-5 fw-semibold ${mediaFrequencia >= 75 ? 'text-success' : 'text-danger'}">
+              ${mediaFrequencia >= 75 ? 'Regular' : 'Atenção'}
             </div>
           </div>
         </div>
@@ -522,12 +635,12 @@ function renderRelatorioClasse(report) {
     `;
   }
 
-  if (!report.alunos?.length) {
-    tbody.innerHTML = '<tr><td colspan="5" class="text-center text-muted">Nenhum aluno matriculado nesta turma.</td></tr>';
+  if (!alunos.length) {
+    tbody.innerHTML = '<tr><td colspan="5" class="text-center text-muted">Nenhum aluno corresponde à busca nesta turma.</td></tr>';
     return;
   }
 
-  tbody.innerHTML = report.alunos
+  tbody.innerHTML = alunos
     .map((aluno) => {
       const taxa = Number(aluno.frequencia ?? 0);
       const statusLabel = taxa >= 75 ? 'Regular' : 'Atenção';
@@ -535,7 +648,7 @@ function renderRelatorioClasse(report) {
 
       return `
         <tr>
-          <td>${aluno.nome}</td>
+          <td>${escapeHtml(aluno.nome)}</td>
           <td>${aluno.presencas ?? 0}</td>
           <td>${aluno.faltas ?? 0}</td>
           <td>${formatPercent(taxa)}</td>
@@ -546,19 +659,23 @@ function renderRelatorioClasse(report) {
     .join('');
 }
 
-function renderRelatorioGeral(report) {
+function renderRelatorioGeral(report, search = '') {
   const turmaBody = document.querySelector('#relatorioGeralTurmasTableBody');
   const alunoBody = document.querySelector('#relatorioGeralAlunosTableBody');
   const resumo = document.querySelector('#relatorioGeralResumo');
 
+  const filteredReport = getFilteredGeneralReport(report, search);
+  const matchingAlunos = filteredReport.alunos;
+  const matchingTurmas = filteredReport.turmas;
+
   if (turmaBody) {
-    if (!report?.turmas?.length) {
-      turmaBody.innerHTML = '<tr><td colspan="5" class="text-center text-muted">Nenhuma turma cadastrada.</td></tr>';
+    if (!matchingTurmas.length) {
+      turmaBody.innerHTML = '<tr><td colspan="4" class="text-center text-muted">Nenhuma turma corresponde à busca.</td></tr>';
     } else {
-      turmaBody.innerHTML = report.turmas
+      turmaBody.innerHTML = matchingTurmas
         .map((turma) => `
           <tr>
-            <td>${turma.nome_classe}</td>
+            <td>${escapeHtml(turma.nome_classe)}</td>
             <td>${turma.total_alunos ?? 0}</td>
             <td>${turma.total_presencas ?? 0}</td>
             <td>${formatPercent(turma.media_presenca ?? 0)}</td>
@@ -569,10 +686,10 @@ function renderRelatorioGeral(report) {
   }
 
   if (alunoBody) {
-    if (!report?.alunos?.length) {
-      alunoBody.innerHTML = '<tr><td colspan="6" class="text-center text-muted">Nenhum aluno cadastrado.</td></tr>';
+    if (!matchingAlunos.length) {
+      alunoBody.innerHTML = '<tr><td colspan="6" class="text-center text-muted">Nenhum aluno corresponde à busca.</td></tr>';
     } else {
-      alunoBody.innerHTML = report.alunos
+      alunoBody.innerHTML = matchingAlunos
         .map((aluno) => {
           const taxa = Number(aluno.frequencia ?? 0);
           const statusLabel = taxa >= 75 ? 'Regular' : 'Atenção';
@@ -580,8 +697,8 @@ function renderRelatorioGeral(report) {
 
           return `
             <tr>
-              <td>${aluno.nome}</td>
-              <td>${aluno.classe_nome || 'Sem turma'}</td>
+              <td>${escapeHtml(aluno.nome)}</td>
+              <td>${escapeHtml(aluno.classe_nome || 'Sem turma')}</td>
               <td>${aluno.presencas ?? 0}</td>
               <td>${aluno.faltas ?? 0}</td>
               <td>${formatPercent(taxa)}</td>
@@ -594,7 +711,16 @@ function renderRelatorioGeral(report) {
   }
 
   if (resumo) {
-    const summary = report?.resumo ?? {};
+    const totalPresencas = matchingAlunos.reduce((total, aluno) => total + Number(aluno.presencas || 0), 0);
+    const totalFaltas = matchingAlunos.reduce((total, aluno) => total + Number(aluno.faltas || 0), 0);
+    const summary = {
+      totalAlunos: matchingAlunos.length,
+      totalClasses: matchingTurmas.length,
+      totalPresencas,
+      mediaGeral: matchingAlunos.length
+        ? matchingAlunos.reduce((total, aluno) => total + Number(aluno.frequencia || 0), 0) / matchingAlunos.length
+        : 0,
+    };
     resumo.innerHTML = `
       <div class="row g-3">
         <div class="col-md-3">
@@ -623,6 +749,13 @@ function renderRelatorioGeral(report) {
         </div>
       </div>
     `;
+
+    const reportTaxa = document.querySelector('#reportTaxa');
+    const reportAlunos = document.querySelector('#reportAlunos');
+    const reportTurmas = document.querySelector('#reportTurmas');
+    if (reportTaxa) reportTaxa.textContent = formatPercent(summary.mediaGeral);
+    if (reportAlunos) reportAlunos.textContent = summary.totalAlunos;
+    if (reportTurmas) reportTurmas.textContent = summary.totalClasses;
   }
 }
 
@@ -1136,10 +1269,25 @@ async function exportAttendanceReportPdf() {
   }
 
   try {
-    const report = await getRelatorioGeral();
+    const filters = getCurrentReportFilters();
+    const search = normalizedReportSearch(document.querySelector('#relatorioBusca')?.value || '');
+    const selectedClassId = Number(document.querySelector('#classeRelatorioSelect')?.value || 0);
+    const selectedStudentId = Number(document.querySelector('#alunoRelatorioSelect')?.value || 0);
+    const studentName = document.querySelector('#relatorioAlunoNome')?.value.trim() || '';
+    const [report, classReport, individualReport] = await Promise.all([
+      getRelatorioGeral(filters),
+      selectedClassId ? getRelatorioClasse(selectedClassId, filters) : Promise.resolve(null),
+      studentName
+        ? getRelatorioAlunoPorNome(studentName, filters)
+        : selectedStudentId
+          ? getRelatorioAluno(selectedStudentId, filters)
+          : Promise.resolve(null),
+    ]);
     if (!Array.isArray(report.frequencias)) {
       throw new Error('Atualize o backend local e tente exportar o relatório novamente.');
     }
+    const filteredReport = getFilteredGeneralReport(report, search);
+    const { alunos: filteredAlunos, turmas: filteredTurmas, frequencias: filteredFrequencias } = filteredReport;
 
     const doc = new jsPDF();
     const pageWidth = doc.internal.pageSize.getWidth();
@@ -1188,9 +1336,17 @@ async function exportAttendanceReportPdf() {
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(9);
     doc.setTextColor(90, 105, 110);
-    doc.text(`Período: ${report.period_label || 'Geral anual'}  |  Emitido em: ${new Date().toLocaleDateString('pt-BR')}`, pageWidth / 2, 61, { align: 'center' });
+    const yearLabel = filters.ano === 'todos' ? 'Todos os anos' : filters.ano;
+    const quarterLabel = reportQuarterName(filters.trimestre);
+    const searchLabel = document.querySelector('#relatorioBusca')?.value.trim() || 'sem filtro';
+    const metadata = [
+      `Ano: ${yearLabel}  |  Trimestre: ${quarterLabel}`,
+      `Busca: ${searchLabel}  |  Gerado em: ${new Date().toLocaleString('pt-BR')}`,
+    ];
+    const metadataLines = metadata.flatMap((line) => doc.splitTextToSize(line, contentWidth));
+    doc.text(metadataLines, pageWidth / 2, 61, { align: 'center' });
 
-    let currentY = 70;
+    let currentY = Math.max(74, 61 + metadataLines.length * 4.5);
     const startNewPage = () => {
       doc.addPage();
       currentY = 16;
@@ -1264,8 +1420,19 @@ async function exportAttendanceReportPdf() {
       currentY += 5;
     };
 
-    const summary = report.resumo || {};
-    const frequencies = report.frequencias;
+    const totalPresencasFiltradas = filteredAlunos.reduce((total, aluno) => total + Number(aluno.presencas || 0), 0);
+    const totalFaltasFiltradas = filteredAlunos.reduce((total, aluno) => total + Number(aluno.faltas || 0), 0);
+    const mediaFiltrada = filteredAlunos.length
+      ? filteredAlunos.reduce((total, aluno) => total + Number(aluno.frequencia || 0), 0) / filteredAlunos.length
+      : 0;
+    const summary = {
+      totalAlunos: filteredAlunos.length,
+      totalClasses: filteredTurmas.length,
+      totalPresencas: totalPresencasFiltradas,
+      totalFaltas: totalFaltasFiltradas,
+      mediaGeral: mediaFiltrada,
+    };
+    const frequencies = filteredFrequencias;
     const lessonDates = new Set(frequencies.map((item) => item.data_aula));
     const summaryRows = [
       ['Alunos matriculados', summary.totalAlunos ?? 0],
@@ -1289,7 +1456,7 @@ async function exportAttendanceReportPdf() {
       { label: 'Presenças', width: contentWidth * 0.17 },
       { label: 'Frequência média', width: contentWidth * 0.2 },
       { label: 'Faltas', width: contentWidth * 0.15 },
-    ], (report.turmas || []).map((turma) => {
+    ], filteredTurmas.map((turma) => {
       const faltas = frequencies.filter((item) => Number(item.classe_id) === Number(turma.id) && Number(item.presente) !== 1).length;
       return [
         turma.nome_classe,
@@ -1300,13 +1467,28 @@ async function exportAttendanceReportPdf() {
       ];
     }));
 
+    drawSectionTitle('Resumo por aluno');
+    drawTable([
+      { label: 'Aluno', width: contentWidth * 0.3 },
+      { label: 'Turma', width: contentWidth * 0.25 },
+      { label: 'Presenças', width: contentWidth * 0.13 },
+      { label: 'Faltas', width: contentWidth * 0.1 },
+      { label: 'Frequência', width: contentWidth * 0.22 },
+    ], filteredAlunos.map((aluno) => [
+      aluno.nome,
+      aluno.classe_nome || 'Sem turma',
+      aluno.presencas ?? 0,
+      aluno.faltas ?? 0,
+      formatPercent(aluno.frequencia ?? 0),
+    ]));
+
     drawSectionTitle('Frequência detalhada por turma');
     const detailColumns = [
       { label: 'Data', width: contentWidth * 0.18 },
       { label: 'Nome do aluno', width: contentWidth * 0.6 },
       { label: 'Presença', width: contentWidth * 0.22 },
     ];
-    const classes = report.turmas || [];
+    const classes = filteredTurmas;
     if (!classes.length) {
       drawTable(detailColumns, [['—', 'Nenhuma turma cadastrada.', '—']]);
     } else {
@@ -1331,6 +1513,55 @@ async function exportAttendanceReportPdf() {
       });
     }
 
+    if (classReport?.classe) {
+      const classMatches = matchesReportSearch(search, classReport.classe.nome_classe);
+      const classAlunos = (classReport.alunos || []).filter((aluno) =>
+        classMatches || matchesReportSearch(search, aluno.nome));
+      drawSectionTitle(`Relatório por turma: ${classReport.classe.nome_classe}`);
+      drawTable([
+        { label: 'Aluno', width: contentWidth * 0.34 },
+        { label: 'Presenças', width: contentWidth * 0.16 },
+        { label: 'Faltas', width: contentWidth * 0.16 },
+        { label: 'Frequência', width: contentWidth * 0.18 },
+        { label: 'Situação', width: contentWidth * 0.16 },
+      ], classAlunos.map((aluno) => [
+        aluno.nome,
+        aluno.presencas ?? 0,
+        aluno.faltas ?? 0,
+        formatPercent(aluno.frequencia ?? 0),
+        Number(aluno.frequencia ?? 0) >= 75 ? 'Regular' : 'Atenção',
+      ]));
+    }
+
+    if (
+      individualReport?.aluno &&
+      matchesReportSearch(search, individualReport.aluno.nome, individualReport.aluno.classe_nome)
+    ) {
+      drawSectionTitle(`Relatório individual: ${individualReport.aluno.nome}`);
+      drawTable([
+        { label: 'Aluno', width: contentWidth * 0.3 },
+        { label: 'Aulas', width: contentWidth * 0.12 },
+        { label: 'Presenças', width: contentWidth * 0.16 },
+        { label: 'Faltas', width: contentWidth * 0.12 },
+        { label: 'Frequência', width: contentWidth * 0.3 },
+      ], [[
+        individualReport.aluno.nome,
+        individualReport.totalAulas ?? 0,
+        individualReport.totalPresencas ?? 0,
+        individualReport.totalFaltas ?? 0,
+        formatPercent(individualReport.taxaFrequencia ?? 0),
+      ]]);
+      drawTable([
+        { label: 'Data da aula', width: contentWidth * 0.28 },
+        { label: 'Turma', width: contentWidth * 0.42 },
+        { label: 'Status', width: contentWidth * 0.3 },
+      ], (individualReport.historicoFrequencia || []).map((item) => [
+        formatAttendanceDate(item.data_aula),
+        item.classe_nome || individualReport.aluno.classe_nome || '—',
+        Number(item.presente) === 1 ? 'Presente' : 'Faltou',
+      ]));
+    }
+
     const pageCount = doc.internal.getNumberOfPages();
     for (let page = 1; page <= pageCount; page += 1) {
       doc.setPage(page);
@@ -1340,7 +1571,7 @@ async function exportAttendanceReportPdf() {
       doc.text(`Página ${page} de ${pageCount}`, pageWidth - margin, pageHeight - 7, { align: 'right' });
     }
 
-    doc.save('relatorio-geral-frequencia.pdf');
+    doc.save('relatorio-sss-frequencia.pdf');
     showToast('Relatório de frequência exportado com sucesso!', 'success');
   } catch (error) {
     console.error('Erro ao exportar relatório de frequência:', error);
@@ -1549,7 +1780,7 @@ function bindPresenceForm() {
         loadDashboardStats(),
         loadRelatorioClasseData(),
         loadRelatorioGeralData(),
-        loadRelatorioTrimestreData(Number(document.querySelector('#trimestreRelatorioSelect')?.value || 1)),
+        loadRelatorioTrimestreData(),
       ]);
     } catch (error) {
       console.error('Erro ao salvar frequência da turma:', error);
@@ -1828,30 +2059,34 @@ async function loadRelatorioAlunoData() {
   const nomeInput = document.querySelector('#relatorioAlunoNome');
   const alunoId = Number(alunoSelect?.value || 0);
   const nomeBusca = nomeInput?.value.trim() || '';
+  const filters = getCurrentReportFilters();
+  const search = normalizedReportSearch(document.querySelector('#relatorioBusca')?.value || '');
 
   try {
-    if (alunoId) {
-      const report = await getRelatorioAluno(alunoId);
-      renderRelatorioAluno(report);
+    if (nomeBusca) {
+      state.reportCache.aluno = await getRelatorioAlunoPorNome(nomeBusca, filters);
+      renderRelatorioAluno(state.reportCache.aluno, search);
       return;
     }
 
-    if (nomeBusca) {
-      const report = await getRelatorioAlunoPorNome(nomeBusca);
-      renderRelatorioAluno(report);
+    if (alunoId) {
+      state.reportCache.aluno = await getRelatorioAluno(alunoId, filters);
+      renderRelatorioAluno(state.reportCache.aluno, search);
       return;
     }
 
     const alunos = await getAlunos();
     if (alunos.length > 0) {
-      const report = await getRelatorioAluno(alunos[0].id);
-      renderRelatorioAluno(report);
+      state.reportCache.aluno = await getRelatorioAluno(alunos[0].id, filters);
+      renderRelatorioAluno(state.reportCache.aluno, search);
       if (alunoSelect) alunoSelect.value = String(alunos[0].id);
     } else {
+      state.reportCache.aluno = null;
       renderRelatorioAluno(null);
     }
   } catch (error) {
     console.error('Erro ao carregar relatório do aluno:', error);
+    state.reportCache.aluno = null;
     renderRelatorioAluno(null);
     showToast(error.message || 'Não foi possível carregar o relatório do aluno.', 'error');
   }
@@ -1860,6 +2095,8 @@ async function loadRelatorioAlunoData() {
 async function loadRelatorioClasseData() {
   const classeSelect = document.querySelector('#classeRelatorioSelect');
   const classeId = Number(classeSelect?.value || 0);
+  const filters = getCurrentReportFilters();
+  const search = normalizedReportSearch(document.querySelector('#relatorioBusca')?.value || '');
 
   try {
     if (!classeSelect) {
@@ -1871,19 +2108,21 @@ async function loadRelatorioClasseData() {
       const classes = await getClasses();
       if (classes.length > 0) {
         classeSelect.value = String(classes[0].id);
-        const report = await getRelatorioClasse(classes[0].id);
-        renderRelatorioClasse(report);
+        state.reportCache.classe = await getRelatorioClasse(classes[0].id, filters);
+        renderRelatorioClasse(state.reportCache.classe, search);
         return;
       }
 
+      state.reportCache.classe = null;
       renderRelatorioClasse(null);
       return;
     }
 
-    const report = await getRelatorioClasse(classeId);
-    renderRelatorioClasse(report);
+    state.reportCache.classe = await getRelatorioClasse(classeId, filters);
+    renderRelatorioClasse(state.reportCache.classe, search);
   } catch (error) {
     console.error('Erro ao carregar relatório da turma:', error);
+    state.reportCache.classe = null;
     renderRelatorioClasse(null);
     showToast(error.message || 'Não foi possível carregar o relatório da turma.', 'error');
   }
@@ -1891,27 +2130,78 @@ async function loadRelatorioClasseData() {
 
 async function loadRelatorioGeralData() {
   try {
-    const report = await getRelatorioGeral();
-    renderRelatorioGeral(report);
+    state.reportCache.geral = await getRelatorioGeral(getCurrentReportFilters());
+    const search = normalizedReportSearch(document.querySelector('#relatorioBusca')?.value || '');
+    renderRelatorioGeral(state.reportCache.geral, search);
   } catch (error) {
     console.error('Erro ao carregar relatório geral:', error);
+    state.reportCache.geral = null;
     renderRelatorioGeral(null);
     showToast(error.message || 'Não foi possível carregar o relatório geral.', 'error');
   }
 }
 
+function getCurrentReportFilters() {
+  return {
+    ano: document.querySelector('#anoRelatorioSelect')?.value || String(new Date().getFullYear()),
+    trimestre: document.querySelector('#trimestreRelatorioSelect')?.value || 'todos',
+  };
+}
+
+function applyReportSearch() {
+  const search = normalizedReportSearch(document.querySelector('#relatorioBusca')?.value || '');
+  renderRelatorioAluno(state.reportCache.aluno, search);
+  renderRelatorioClasse(state.reportCache.classe, search);
+  renderRelatorioGeral(state.reportCache.geral, search);
+}
+
+async function initializeReportYearOptions() {
+  const yearSelect = document.querySelector('#anoRelatorioSelect');
+  const quarterSelect = document.querySelector('#trimestreRelatorioSelect');
+  const currentDate = new Date();
+  const currentYear = String(currentDate.getFullYear());
+  const currentQuarter = String(Math.floor(currentDate.getMonth() / 3) + 1);
+  if (!yearSelect || !quarterSelect) return;
+
+  yearSelect.innerHTML = '<option value="todos">Todos os anos</option>';
+  try {
+    const years = await getAttendanceYears();
+    const availableYears = [...new Set([Number(currentYear), ...years.map(Number)])]
+      .filter((year) => Number.isInteger(year))
+      .sort((left, right) => right - left);
+    yearSelect.innerHTML += availableYears
+      .map((year) => `<option value="${year}">${year}</option>`)
+      .join('');
+  } catch (error) {
+    console.error('Erro ao carregar anos disponíveis para os relatórios:', error);
+    showToast(error.message || 'Não foi possível carregar os anos disponíveis.', 'error');
+    yearSelect.innerHTML += `<option value="${currentYear}">${currentYear}</option>`;
+  }
+
+  yearSelect.value = currentYear;
+  quarterSelect.value = currentQuarter;
+}
+
 function bindRelatorioControls() {
+  if (state.reportControlsBound) return;
+  state.reportControlsBound = true;
+
   const alunoSelect = document.querySelector('#alunoRelatorioSelect');
   const alunoInput = document.querySelector('#relatorioAlunoNome');
   const alunoButton = document.querySelector('#btnBuscarRelatorioAluno');
   const classeSelect = document.querySelector('#classeRelatorioSelect');
+  const yearSelect = document.querySelector('#anoRelatorioSelect');
   const trimestreSelect = document.querySelector('#trimestreRelatorioSelect');
+  const reportSearch = document.querySelector('#relatorioBusca');
 
   if (alunoButton) {
     alunoButton.addEventListener('click', loadRelatorioAlunoData);
   }
 
   if (alunoInput) {
+    alunoInput.addEventListener('input', () => {
+      if (alunoInput.value.trim() && alunoSelect) alunoSelect.value = '';
+    });
     alunoInput.addEventListener('keydown', (event) => {
       if (event.key === 'Enter') {
         event.preventDefault();
@@ -1934,12 +2224,21 @@ function bindRelatorioControls() {
     classeSelect.addEventListener('change', loadRelatorioClasseData);
   }
 
-  if (trimestreSelect) {
-    trimestreSelect.addEventListener('change', () => {
-      const trimestre = Number(trimestreSelect.value || 1);
-      loadRelatorioTrimestreData(trimestre);
-    });
-  }
+  const reloadFilteredReports = () => Promise.all([
+    loadRelatorioAlunoData(),
+    loadRelatorioClasseData(),
+    loadRelatorioGeralData(),
+    loadRelatorioTrimestreData(),
+  ]);
+  yearSelect?.addEventListener('change', reloadFilteredReports);
+  trimestreSelect?.addEventListener('change', reloadFilteredReports);
+  reportSearch?.addEventListener('input', applyReportSearch);
+  document.querySelector('#btnExportPdfRelatorio')?.addEventListener('click', exportAttendanceReportPdf);
+}
+
+function reportQuarterName(trimestre) {
+  if (trimestre === 'todos') return 'Todos os trimestres';
+  return document.querySelector('#trimestreRelatorioSelect')?.selectedOptions?.[0]?.textContent || `${trimestre}º Trimestre`;
 }
 
 function renderRelatorioTrimestre(report) {
@@ -1947,7 +2246,7 @@ function renderRelatorioTrimestre(report) {
   if (!resumo) return;
 
   if (!report || !report.resumo) {
-    resumo.innerHTML = '<div class="alert alert-light mb-0">Nenhum dado disponível para este trimestre.</div>';
+    resumo.innerHTML = '<div class="alert alert-light mb-0">Nenhum dado disponível para este período.</div>';
     return;
   }
 
@@ -1960,7 +2259,7 @@ function renderRelatorioTrimestre(report) {
       <div class="col-md-3">
         <div class="border rounded p-3 h-100 bg-light-subtle">
           <small class="text-muted">Período</small>
-          <div class="fw-semibold">${report.period_label || 'Trimestre'}</div>
+          <div class="fw-semibold">${escapeHtml(report.period_label || 'Período')}</div>
         </div>
       </div>
       <div class="col-md-3">
@@ -1986,9 +2285,11 @@ function renderRelatorioTrimestre(report) {
   `;
 }
 
-async function loadRelatorioTrimestreData(trimestre = 1) {
+async function loadRelatorioTrimestreData() {
   try {
-    const report = await getRelatorioTrimestre(Number(trimestre) || 1);
+    const filters = getCurrentReportFilters();
+    const trimestre = filters.trimestre === 'todos' ? 0 : Number(filters.trimestre);
+    const report = await getRelatorioTrimestre(trimestre, filters.ano);
     renderRelatorioTrimestre(report);
   } catch (error) {
     console.error('Erro ao carregar relatório por trimestre:', error);
@@ -2009,16 +2310,12 @@ async function initialize() {
   bindEditAgendaForm();
   bindCargoForm();
   bindRelatorioControls();
+  bindDashboardDetailsButton();
 
   const exportButton = document.querySelector('#btnExportPdf');
-  const exportButtonRelatorio = document.querySelector('#btnExportPdfRelatorio');
 
   if (exportButton) {
     exportButton.addEventListener('click', exportDashboardPdf);
-  }
-
-  if (exportButtonRelatorio) {
-    exportButtonRelatorio.addEventListener('click', exportAttendanceReportPdf);
   }
 
   renderAuthState();
@@ -2040,11 +2337,12 @@ async function initialize() {
   ]);
 
   populateRelatorioSelects(alunos || [], classes || []);
+  await initializeReportYearOptions();
   await Promise.all([
     loadRelatorioAlunoData(),
     loadRelatorioClasseData(),
     loadRelatorioGeralData(),
-    loadRelatorioTrimestreData(Number(document.querySelector('#trimestreRelatorioSelect')?.value || 1)),
+    loadRelatorioTrimestreData(),
   ]);
 
   return { stats, alunos, classes, usuarios, agendas, professores };

@@ -815,6 +815,23 @@ button, input, select {
   background: linear-gradient(135deg, #d9534f, #b93835);
 }
 
+.toast-message.info {
+  background: linear-gradient(135deg, #2879a5, #205d80);
+}
+
+.report-controls {
+  border-top: 1px solid var(--border);
+  padding-top: 1rem;
+}
+
+.dashboard-grid .large-panel > .small {
+  margin: -0.5rem 0 0;
+}
+
+.bars-chart .alert {
+  align-self: center;
+}
+
 .btn-delete-aluno {
   border-radius: 999px;
   font-size: 0.75rem;

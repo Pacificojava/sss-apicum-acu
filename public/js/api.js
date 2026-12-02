@@ -120,6 +120,10 @@ export async function getDashboardStats() {
   return requestJson('/api/dashboard/stats');
 }
 
+export async function getAttendanceYears() {
+  return requestJson('/api/relatorios/anos');
+}
+
 export async function saveFrequenciaClasse(payload) {
   return requestJson('/api/frequencias/lote', {
     method: 'POST',
@@ -188,23 +192,36 @@ export async function deleteAluno(id) {
   });
 }
 
-export async function getRelatorioAluno(id) {
-  return requestJson(`/api/relatorios/aluno/${id}`);
+function reportFilterQuery(filters = {}) {
+  const params = new URLSearchParams();
+  if (filters.ano) params.set('ano', String(filters.ano));
+  if (filters.trimestre) params.set('trimestre', String(filters.trimestre));
+  return params.toString();
 }
 
-export async function getRelatorioAlunoPorNome(nome) {
+export async function getRelatorioAluno(id, filters = {}) {
+  const query = reportFilterQuery(filters);
+  return requestJson(`/api/relatorios/aluno/${id}${query ? `?${query}` : ''}`);
+}
+
+export async function getRelatorioAlunoPorNome(nome, filters = {}) {
   const params = new URLSearchParams({ nome });
+  const query = reportFilterQuery(filters);
+  new URLSearchParams(query).forEach((value, key) => params.set(key, value));
   return requestJson(`/api/relatorios/aluno?${params.toString()}`);
 }
 
-export async function getRelatorioClasse(classeId) {
-  return requestJson(`/api/relatorios/classe/${classeId}`);
+export async function getRelatorioClasse(classeId, filters = {}) {
+  const query = reportFilterQuery(filters);
+  return requestJson(`/api/relatorios/classe/${classeId}${query ? `?${query}` : ''}`);
 }
 
-export async function getRelatorioGeral() {
-  return requestJson('/api/relatorios/geral');
+export async function getRelatorioGeral(filters = {}) {
+  const query = reportFilterQuery(filters);
+  return requestJson(`/api/relatorios/geral${query ? `?${query}` : ''}`);
 }
 
-export async function getRelatorioTrimestre(trimestre) {
-  return requestJson(`/api/relatorios/trimestre/${trimestre}`);
+export async function getRelatorioTrimestre(trimestre, ano = 'todos') {
+  const params = new URLSearchParams({ ano: String(ano) });
+  return requestJson(`/api/relatorios/trimestre/${trimestre}?${params.toString()}`);
 }
