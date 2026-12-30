@@ -148,7 +148,7 @@ async function classeProfessoresExistem(classe: ClasseInput): Promise<boolean> {
   if (ids.length === 0) return true;
 
   const professores = await all<{ id: number }>(
-    'SELECT id FROM alunos WHERE cargo = ? AND id = ANY(?::int[])',
+    'SELECT id FROM alunos WHERE id_cargo = ? AND id = ANY(?::int[])',
     ['Professor(a)', ids],
   );
   return professores.length === ids.length;
@@ -342,7 +342,7 @@ app.get('/api/classes', async (_req: Request, res: Response) => {
 app.get('/api/professores', async (_req: Request, res: Response) => {
   try {
     const professores = await all<{ id: number; nome: string }>(
-      "SELECT id, nome FROM alunos WHERE cargo = ? ORDER BY nome ASC",
+      "SELECT id, nome FROM alunos WHERE id_cargo = ? ORDER BY nome ASC",
       ['Professor(a)'],
     );
     return res.json(professores);
@@ -717,9 +717,9 @@ app.post('/api/alunos', async (req: Request, res: Response) => {
       return res.status(404).json({ error: 'Classe não encontrada.' });
     }
 
-    const created = await run('INSERT INTO alunos (nome, idade, cargo, classe_id) VALUES (?, ?, ?, ?)', [nomeAluno, idadeAluno, cargoAluno, classeId]);
+    const created = await run('INSERT INTO alunos (nome, idade, id_cargo, classe_id) VALUES (?, ?, ?, ?)', [nomeAluno, idadeAluno, cargoAluno, classeId]);
     const aluno = await get<{ id: number; nome: string; idade: number; cargo: string; classe_id: number; classe_nome: string }>(
-      `SELECT a.id, a.nome, a.idade, a.cargo, a.classe_id, c.nome_classe AS classe_nome
+      `SELECT a.id, a.nome, a.idade, a.id_cargo AS cargo, a.classe_id, c.nome_classe AS classe_nome
        FROM alunos a
        INNER JOIN classes c ON c.id = a.classe_id
        WHERE a.id = ?`,
@@ -751,7 +751,7 @@ app.get('/api/alunos/classe/:classe_id', async (req: Request, res: Response) => 
       classe_id: number;
       classe_nome: string;
     }>(
-      `SELECT a.id, a.nome, a.idade, a.cargo, a.classe_id, c.nome_classe AS classe_nome
+      `SELECT a.id, a.nome, a.idade, a.id_cargo AS cargo, a.classe_id, c.nome_classe AS classe_nome
        FROM alunos a
        INNER JOIN classes c ON c.id = a.classe_id
        WHERE a.classe_id = ?
@@ -776,7 +776,7 @@ app.get('/api/alunos', async (_req: Request, res: Response) => {
       classe_id: number;
       classe_nome: string;
     }>(
-      `SELECT a.id, a.nome, a.idade, a.cargo, a.classe_id, c.nome_classe AS classe_nome
+      `SELECT a.id, a.nome, a.idade, a.id_cargo AS cargo, a.classe_id, c.nome_classe AS classe_nome
        FROM alunos a
        INNER JOIN classes c ON c.id = a.classe_id
        ORDER BY a.nome ASC`,
@@ -831,7 +831,7 @@ app.put('/api/alunos/:id', async (req: Request, res: Response) => {
     }
 
     await run(
-      'UPDATE alunos SET nome = ?, idade = ?, cargo = ?, classe_id = ? WHERE id = ?',
+      'UPDATE alunos SET nome = ?, idade = ?, id_cargo = ?, classe_id = ? WHERE id = ?',
       [nomeAluno, idadeAluno, cargoAluno, classeId, alunoId],
     );
 
